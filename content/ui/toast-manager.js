@@ -51,6 +51,15 @@ class ToastManager {
     this.toastQueue = []; // 消息隊列
     this.maxConcurrentToasts = 3; // 最大同時顯示數量
     this.defaultDuration = 3000; // 默認顯示時間（3秒，比舊版稍長）
+    this.fullscreenChangeHandler = () => {
+      const parent = this.getToastParent();
+      for (const toast of this.activeToasts) {
+        if (toast.parentElement !== parent) {
+          parent.appendChild(toast);
+        }
+      }
+      this.updateToastPositions();
+    };
     
     // 調試模式（將由 ConfigBridge 設置）
     this.debug = false;
@@ -149,8 +158,8 @@ class ToastManager {
   displayToast(toastConfig) {
     const toast = this.createToastElement(toastConfig);
     
-    // 添加到頁面
-    document.body.appendChild(toast);
+    // 全螢幕元素位於瀏覽器 top layer，body 下的 toast 無法靠 z-index 顯示在其上。
+    this.getToastParent().appendChild(toast);
     this.activeToasts.add(toast);
     
     // 更新所有 toast 的位置
@@ -168,6 +177,10 @@ class ToastManager {
     
     this.log(`Toast 已顯示，當前活躍數量: ${this.activeToasts.size}`);
     return toastConfig.id;
+  }
+
+  getToastParent() {
+    return document.fullscreenElement || document.body;
   }
 
   // 創建 Toast 元素
@@ -376,6 +389,7 @@ class ToastManager {
   cleanup() {
     this.log('清理 Toast 管理器資源...');
     
+    document.removeEventListener('fullscreenchange', this.fullscreenChangeHandler);
     this.clearAll();
     this.isInitialized = false;
     
@@ -385,6 +399,7 @@ class ToastManager {
   // 設置事件處理器
   setupEventHandlers() {
     // 配置變更已通過 ConfigBridge 訂閱處理
+    document.addEventListener('fullscreenchange', this.fullscreenChangeHandler);
   }
 
   log(message, ...args) {

@@ -579,15 +579,23 @@ const observer = new MutationObserver((mutations) => {
 
 **API**:
 ```javascript
-ToastManager.success('翻譯提交成功！');
-ToastManager.error('提交失敗，請稍後重試');
-ToastManager.info('正在同步數據...');
+// UIManager 持有已初始化的 ToastManager 實例
+toastManager.showSuccess('翻譯提交成功！');
+toastManager.showError('提交失敗，請稍後重試');
+toastManager.showInfo('正在同步數據...');
 ```
 
 **特點**:
 - 自動消失（3 秒）
 - 支持不同類型（success/error/info/warning）
 - 隊列管理避免重疊
+
+**全螢幕掛載與生命週期**:
+- ToastManager 自行管理通知的掛載位置，不依賴 FullscreenHandler 的組件容器搬移。
+- 新通知（含出隊通知）掛到 `document.fullscreenElement || document.body`；全螢幕 top layer 會遮住掛在 `body` 的通知，提高 `z-index` 無法解決。
+- 監聽 `fullscreenchange`，將既有通知搬到目前全螢幕元素；退出時搬回 `body`。保留同一 DOM 節點及原有計時、關閉事件，並重新計算堆疊位置。
+- `cleanup()` 解除全螢幕 listener 並清除通知與隊列，避免組件重建後留下舊 listener。
+- 回歸測試：`tests/toast-manager-fullscreen.test.mjs` 覆蓋新增掛載、全螢幕目標切換、進出全螢幕、隊列到期與清理；實際可見性另以瀏覽器全螢幕驗證。
 
 #### 3.8 SubtitleStyleManager (`content/ui/subtitle-style-manager.js`)
 
