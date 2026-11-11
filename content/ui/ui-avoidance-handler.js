@@ -19,6 +19,8 @@ class UIAvoidanceHandler {
     this.avoidanceTimer = null;
     this.mouseTimer = null;
     this.lastState = null;
+    this.avoidanceTarget = null;
+    this.avoidanceOffset = 0;
     
     // 回調函數配置
     this.callbacks = {
@@ -122,10 +124,61 @@ class UIAvoidanceHandler {
 
   /**
    * 獲取當前的目標元素
-   * @returns {HTMLElement|null} 當前存在的 regionContainer 元素
+   * 單語掛載點優先：雙轉單後 dual region 仍可能存在，但內容已隱藏。
+   * @returns {HTMLElement|null} 當前顯示中的字幕掛載元素
    */
   getTargetElement() {
+    const singleContainer = document.querySelector('#subpal-subtitle-container');
+    if (singleContainer && this.isElementRendered(singleContainer)) {
+      return singleContainer;
+    }
     return document.querySelector(this.targetSelector);
+  }
+
+  /**
+   * 元素是否實際參與版面（display/visibility 可見）
+   */
+  isElementRendered(element) {
+    if (!element) return false;
+    const style = getComputedStyle(element);
+    return style.display !== 'none' && style.visibility !== 'hidden';
+  }
+
+  /**
+   * 取得元素內真正可見的文字 bounds。
+   * 單語容器是整個 TTML region，直接用容器 rect 會讓 before 字幕被誤判重疊。
+   */
+  getVisibleTextBounds(element) {
+    if (!element) return null;
+
+    if (element.id === 'subpal-subtitle-container') {
+      const textElement = element.querySelector('.subpal-subtitle-text');
+      return this.getVisibleRect(textElement);
+    }
+
+    // 雙語 region：合併所有可見文字容器的 bounds
+    const rects = [];
+    for (const child of element.children) {
+      const rect = this.getVisibleRect(child, { skipTransparent: true });
+      if (rect) rects.push(rect);
+    }
+    if (rects.length === 0) return null;
+
+    const top = Math.min(...rects.map((rect) => rect.top));
+    const bottom = Math.max(...rects.map((rect) => rect.bottom));
+    const left = Math.min(...rects.map((rect) => rect.left));
+    const right = Math.max(...rects.map((rect) => rect.right));
+    return { top, bottom, left, right, width: right - left, height: bottom - top };
+  }
+
+  getVisibleRect(element, { skipTransparent = false } = {}) {
+    if (!element) return null;
+    const style = getComputedStyle(element);
+    if (style.display === 'none' || style.visibility === 'hidden') return null;
+    if (skipTransparent && parseFloat(style.opacity) === 0) return null;
+    const rect = element.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    return rect;
   }
 
   /**
@@ -580,9 +633,11 @@ class UIAvoidanceHandler {
   processStateChange(currentState) {
     const shouldAvoid = currentState.visible && currentState.opacity > this.config.opacityThreshold;
     
-    if (shouldAvoid && !this.isAvoiding) {
+    // 同一 mount 的幾何也會因換 cue 改變，因此可見時一律重算；
+    // triggerAvoidance 會在偏移未變時保持現有 transform，不重啟動畫。
+    if (shouldAvoid) {
       this.triggerAvoidance(currentState.position);
-    } else if (!shouldAvoid && this.isAvoiding) {
+    } else if (this.isAvoiding) {
       this.triggerRestore();
     }
   }
@@ -597,7 +652,7 @@ class UIAvoidanceHandler {
       this.avoidanceTimer = null;
     }
     
-    // 動態查找當前的 regionContainer
+    // 動態查找當前顯示中的字幕掛載元素
     const targetElement = this.getTargetElement();
     if (!targetElement) {
       // 容器尚未建立（例如載入初期），不更動 isAvoiding 狀態
@@ -606,23 +661,48 @@ class UIAvoidanceHandler {
       return;
     }
 
+    // 模式切換（單／雙語）會換目標：先還原舊目標，再對新目標重新計算。
+    const previousTarget = this.avoidanceTarget;
+    const targetChanged = Boolean(previousTarget && previousTarget !== targetElement);
+    if (targetChanged && this.isAvoiding) {
+      this.restoreElement(previousTarget);
+    }
+
     const avoidanceOffset = this.calculateAvoidanceOffset(targetElement, controlBarPosition);
 
     if (avoidanceOffset === 0) {
-      // 沒有重疊，不需閃避；但也不更新狀態（因為實際上沒有套用 transform）
-      this.log('未檢測到重疊，無需閃避');
+      // 目前幾何沒有重疊：若先前有套用 transform，必須還原。
+      if (this.isAvoiding) {
+        this.log('未檢測到重疊，恢復正常位置');
+        this.isAvoiding = false;
+        this.avoidanceOffset = 0;
+        this.restoreElement(targetElement);
+        this.avoidanceTarget = null;
+        this.notifyPositionChange(false, 0);
+      } else {
+        this.log('未檢測到重疊，無需閃避');
+      }
+      return;
+    }
+
+    // 同一 mount、同一偏移（忽略量測精度噪音）：保持 transform，不重啟動畫。
+    if (this.isAvoiding && !targetChanged &&
+        this.avoidanceTarget === targetElement &&
+        Math.abs(this.avoidanceOffset - avoidanceOffset) < 0.01) {
       return;
     }
 
     this.log('觸發 UI 閃避');
     this.isAvoiding = true;
+    this.avoidanceTarget = targetElement;
+    this.avoidanceOffset = avoidanceOffset;
 
     // 設置動畫
     targetElement.style.transition = `transform ${this.config.animationDuration}ms ease-out`;
     targetElement.style.transform = `translateY(${avoidanceOffset}px)`;
     targetElement.setAttribute('data-avoiding', 'true');
 
-    this.log(`regionContainer 閃避中，偏移: ${avoidanceOffset}px`);
+    this.log(`字幕掛載元素閃避中，偏移: ${avoidanceOffset}px`);
 
     // 通知位置變化（閃避）
     this.notifyPositionChange(true, avoidanceOffset);
@@ -657,18 +737,49 @@ class UIAvoidanceHandler {
    * 恢復目標元素
    */
   restoreTargetElement() {
-    const targetElement = this.getTargetElement();
+    const targetElement = this.avoidanceTarget || this.getTargetElement();
     if (!targetElement) {
       this.log('未找到目標元素，跳過恢復');
       return;
     }
-    
+
+    this.restoreElement(targetElement);
+    this.avoidanceTarget = null;
+    this.avoidanceOffset = 0;
+
+    this.log('字幕掛載元素恢復正常位置');
+  }
+
+  restoreElement(targetElement) {
+    if (!targetElement) return;
+
     // 設置恢復動畫
     targetElement.style.transition = `transform ${this.config.animationDuration}ms ease-out`;
     targetElement.style.transform = '';
     targetElement.removeAttribute('data-avoiding');
-    
-    this.log('regionContainer 恢復正常位置');
+  }
+
+  /**
+   * 取得「未套用本次閃避」的文字 bounds。
+   * 只讀取實際動畫中的 translation，不能暫清 transform 量測，否則每次 poll
+   * 都會取消／重啟 transition。還原途中即使 inline transform 已清空，仍須扣除位移。
+   */
+  getUnavoidedTextBounds(element) {
+    if (!element) return null;
+
+    const rect = this.getVisibleTextBounds(element);
+    if (!rect) return null;
+    const transform = getComputedStyle(element).transform;
+    const translationY = transform && transform !== 'none'
+      ? new DOMMatrixReadOnly(transform).m42
+      : 0;
+
+    // matrix 與 rect 的序列化精度不同；消除浮點噪音，避免同一 offset 被反覆重設。
+    return {
+      ...rect,
+      top: Math.round((rect.top - translationY) * 1000) / 1000,
+      bottom: Math.round((rect.bottom - translationY) * 1000) / 1000
+    };
   }
 
   /**
@@ -680,10 +791,14 @@ class UIAvoidanceHandler {
       return 0;
     }
     
-    const elementRect = element.getBoundingClientRect();
+    const elementRect = this.getUnavoidedTextBounds(element);
+    if (!elementRect) {
+      this.log('calculateAvoidanceOffset: 沒有可見文字 bounds');
+      return 0;
+    }
     const controlBarRect = controlBarPosition;
     
-    this.log(`元素位置: top=${elementRect.top}, bottom=${elementRect.bottom}`);
+    this.log(`文字位置: top=${elementRect.top}, bottom=${elementRect.bottom}`);
     this.log(`控制欄位置: top=${controlBarRect.top}, bottom=${controlBarRect.bottom}`);
     
     // 檢查是否在垂直方向與控制欄重疊（只檢查 Y 軸）
@@ -768,6 +883,8 @@ class UIAvoidanceHandler {
     this.controlBarSelector = null;
     this.scrubberBarSelector = null;
     this.lastState = null;
+    this.avoidanceTarget = null;
+    this.avoidanceOffset = 0;
     
     this.isInitialized = false;
     this.log('UI 閃避處理器資源清理完成');

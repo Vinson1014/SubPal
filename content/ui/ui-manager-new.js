@@ -315,15 +315,34 @@ class UIManager {
       this.updateVoteDisplay(processedSubtitle);
       
       // 在雙語模式下，為 currentSubtitle 添加 primaryContainer 引用
-      if (processedSubtitle.isDualSubtitle && this.subtitleDisplay.primaryContainer) {
+      if (processedSubtitle.isDualSubtitle &&
+          processedSubtitle.dualSubtitleData?.isDualModeEnabled &&
+          this.subtitleDisplay.primaryContainer) {
         this.currentSubtitle.primaryContainer = this.subtitleDisplay.primaryContainer;
         this.log('已添加 primaryContainer 引用至 currentSubtitle');
       }
+
+      // 懸停與面板定位必須跟隨實際顯示的文字元素；
+      // 單語的 getContainer() 是整個 region，不可當互動錨點。
+      const interactionTarget = typeof this.subtitleDisplay.getInteractionTarget === 'function'
+        ? this.subtitleDisplay.getInteractionTarget()
+        : null;
+      if (interactionTarget) {
+        this.currentSubtitle.activeTextElement = interactionTarget;
+      }
+
+      // 每個 cue 的 region／文字幾何都可能改變；即使 mount 相同也要重算閃避。
+      this.uiAvoidanceHandler?.handleControlBarChange?.();
       
       // 註：移除了註冊邏輯，改用動態查找 #subpal-region-container
       
       // 設置懸停事件來控制交互面板（只在首次設置或字幕變化時）
       this.setupSubtitleHoverEvents();
+
+      // 面板已顯示時，換 cue 也要跟著新文字重新定位，不能等下一次 mouseenter。
+      if (this.interactionPanel?.isVisible) {
+        this.interactionPanel.updatePosition(this.currentSubtitle);
+      }
     }
   }
 
@@ -437,7 +456,10 @@ class UIManager {
   setupSubtitleHoverEvents() {
     if (!this.currentSubtitle) return;
     
-    const subtitleContainer = this.subtitleDisplay.getContainer();
+    // 綁定實際文字元素，而不是整個 region；空白 region 不可觸發面板。
+    const subtitleContainer = typeof this.subtitleDisplay.getInteractionTarget === 'function'
+      ? this.subtitleDisplay.getInteractionTarget()
+      : this.subtitleDisplay.getContainer();
     const interactionContainer = this.interactionPanel.getContainer();
     
     if (!subtitleContainer || !interactionContainer) {

@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <body style="margin: 0; background: #000;">
+    <main class="watch-video" style="position: relative; width: 100vw; height: 100vh;">
+      <div
+        id="fake-control-bar"
+        class="watch-video--bottom-controls-container"
+        style="position: fixed; left: 0; top: 560px; width: 100%; height: 140px; background: rgba(0, 0, 0, 0.6); opacity: 0;"
+      >
+        <div
+          id="fake-scrubber"
+          data-uia="scrubber-bar"
+          style="position: absolute; left: 0; top: 10px; width: 100%; height: 20px; background: #555;"
+        ></div>
+      </div>
+    </main>
+    <script type="module">
+      import { SubtitleDisplay } from '../../content/ui/subtitle-display.js';
+      import { InteractionPanel } from '../../content/ui/interaction-panel.js';
+      import { UIAvoidanceHandler } from '../../content/ui/ui-avoidance-handler.js';
+      import { UIManager } from '../../content/ui/ui-manager-new.js';
+
+      const REGION = { left: 100, top: 100, width: 1080, height: 500, displayAlign: 'after' };
+
+      const display = new SubtitleDisplay();
+      display.isInitialized = true;
+      display.createContainer();
+
+      const panel = new InteractionPanel();
+      panel.isInitialized = true;
+      panel.createPanel();
+      panel.setupButtons();
+      panel.setupHoverLogic();
+
+      const manager = new UIManager();
+      manager.isInitialized = true;
+      manager.subtitleDisplay = display;
+      manager.interactionPanel = panel;
+      manager.subtitleReplacer = { isInitialized: false };
+      manager.syncNativeSubtitleVisibilityForSubtitle = () => {};
+      manager.updateVoteDisplay = () => {};
+      manager.log = () => {};
+
+      const avoidance = new UIAvoidanceHandler({
+        onPositionChange: (isAvoiding, offset) => manager.handleUIAvoidanceChange(isAvoiding, offset)
+      });
+      avoidance.isInitialized = true;
+      avoidance.controlBarSelector = '.watch-video--bottom-controls-container';
+      manager.uiAvoidanceHandler = avoidance;
+
+      window.__progressClicks = 0;
+      document.querySelector('#fake-scrubber').addEventListener('click', () => {
+        window.__progressClicks += 1;
+      });
+
+      let cueTimestamp = 0;
+
+      async function showSingle({ position = REGION, text = '要不要打賭是他殺了他？', isDualSubtitle = false, dualEnabled = false } = {}) {
+        await manager.showSubtitle({
+          text,
+          mode: 'intercept',
+          position,
+          isDualSubtitle,
+          dualSubtitleData: isDualSubtitle
+            ? { isDualModeEnabled: dualEnabled, primaryText: text, secondaryText: dualEnabled ? 'Secondary line' : '' }
+            : undefined,
+          timestamp: ++cueTimestamp
+        }, true);
+      }
+
+      async function showDual() {
+        await manager.showSubtitle({
+          text: '主要字幕',
+          mode: 'intercept',
+          position: REGION,
+          isDualSubtitle: true,
+          dualSubtitleData: { isDualModeEnabled: true, primaryText: '主要字幕', secondaryText: 'Secondary line' },
+          timestamp: ++cueTimestamp
+        }, true);
+      }
+
+      function showControlBar() {
+        document.querySelector('#fake-control-bar').style.opacity = '1';
+        avoidance.handleControlBarChange();
+      }
+
+      function hideControlBar() {
+        document.querySelector('#fake-control-bar').style.opacity = '0';
+        avoidance.handleControlBarChange();
+      }
+
+      window.__subpalFixture = {
+        display,
+        panel,
+        manager,
+        avoidance,
+        showSingle,
+        showDual,
+        showControlBar,
+        hideControlBar,
+        REGION
+      };
+      window.__ready = true;
+    </script>
+  </body>
+</html>

@@ -451,29 +451,16 @@ class InteractionPanel {
       return;
     }
     
-    let targetPosition;
-    
-    // 在雙語模式下，使用主要字幕容器的實際位置
-    if (subtitleData.isDualSubtitle && subtitleData.primaryContainer) {
-      // 獲取主要字幕容器的實際位置
-      const primaryRect = subtitleData.primaryContainer.getBoundingClientRect();
-      targetPosition = {
-        left: primaryRect.left,
-        top: primaryRect.top,
-        width: primaryRect.width,
-        height: primaryRect.height
-      };
-      this.log('使用主要字幕容器位置 (雙語模式)', targetPosition);
-    } else if (subtitleData.position) {
-      // DOM 模式或單語模式：使用 subtitleData.position
-      targetPosition = subtitleData.position;
-      this.log('使用 subtitleData.position (DOM/單語模式)', targetPosition);
-    } else {
+    const targetPosition = this.resolveAnchorPosition(subtitleData);
+    if (!targetPosition) {
       this.log('無法獲取有效的字幕位置信息');
       return;
     }
     
     const panelRect = this.container.getBoundingClientRect();
+    // 用 layout 尺寸而非含 transform 的 rect，避免定位時 scale 動畫讓面板偏移。
+    const panelWidth = this.container.offsetWidth || panelRect.width;
+    const panelHeight = this.container.offsetHeight || panelRect.height;
     const margin = 8; // 與字幕容器間距
     
     let left, top;
@@ -481,12 +468,12 @@ class InteractionPanel {
     // 按照舊版設計：右上角外側，與字幕有一定重疊
     // left = 字幕右邊 - 按鈕寬度的一半（實現部分重疊）
     // top = 字幕上方 - 按鈕高度 - 間距
-    left = targetPosition.left + targetPosition.width - (panelRect.width * 0.5);
-    top = targetPosition.top - panelRect.height - margin;
+    left = targetPosition.left + targetPosition.width - (panelWidth * 0.5);
+    top = targetPosition.top - panelHeight - margin;
     
     // 邊界檢查
-    const maxLeft = window.innerWidth - panelRect.width - 10;
-    const maxTop = window.innerHeight - panelRect.height - 10;
+    const maxLeft = window.innerWidth - panelWidth - 10;
+    const maxTop = window.innerHeight - panelHeight - 10;
     
     left = Math.max(10, Math.min(left, maxLeft));
     top = Math.max(10, Math.min(top, maxTop));
@@ -496,6 +483,31 @@ class InteractionPanel {
     this.container.style.top = `${top}px`;
     
     this.log(`更新交互面板位置（右上角重疊）: left=${left}, top=${top}`);
+  }
+
+  // 取得面板應貼齊的文字範圍。
+  // 優先使用實際文字元素（含目前 transform），避免用 region 或隱藏的 primary 定位。
+  resolveAnchorPosition(subtitleData) {
+    const activeText = subtitleData.activeTextElement;
+    if (activeText?.isConnected) {
+      const rect = activeText.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        return rect;
+      }
+    }
+
+    const primaryContainer = subtitleData.primaryContainer;
+    if (primaryContainer?.isConnected) {
+      const style = getComputedStyle(primaryContainer);
+      if (style.display !== 'none' && style.visibility !== 'hidden') {
+        const rect = primaryContainer.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          return rect;
+        }
+      }
+    }
+
+    return subtitleData.position || null;
   }
 
   // 顯示面板

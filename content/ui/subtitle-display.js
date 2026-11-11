@@ -159,7 +159,7 @@ class SubtitleDisplay {
     this.updatePosition(subtitleData.position);
     
     // 顯示容器
-    this.container.style.display = 'block';
+    this.container.style.display = subtitleData.position ? 'flex' : 'block';
   }
 
   // 顯示雙語字幕（參考重構計劃中的設計）
@@ -266,7 +266,7 @@ class SubtitleDisplay {
     this.container.style.cssText = `
       position: fixed;
       z-index: 10000;
-      pointer-events: auto;
+      pointer-events: none;
       display: none;
     `;
     
@@ -276,6 +276,7 @@ class SubtitleDisplay {
     this.element.style.cssText = `
       position: relative;
       display: inline-block;
+      pointer-events: auto;
       white-space: pre-wrap;
       word-wrap: break-word;
       line-height: 1.2;
@@ -351,6 +352,8 @@ class SubtitleDisplay {
   switchToSingleMode() {
     this.log('切換到單語模式');
     this.isDualMode = false;
+    // 單／雙語定位的是不同 DOM，不能沿用另一個容器的位置快取。
+    this.lastPosition = null;
     
     // 隱藏雙語容器
     this.hideDualSubtitle();
@@ -365,6 +368,7 @@ class SubtitleDisplay {
   switchToDualMode() {
     this.log('切換到雙語模式');
     this.isDualMode = true;
+    this.lastPosition = null;
     
     // 隱藏單語容器
     this.hideSingleSubtitle();
@@ -469,15 +473,20 @@ class SubtitleDisplay {
   // 更新位置（修復偏移問題）
   updatePosition(position) {
     if (!this.container || !position) return;
+
+    const displayAlign = this.currentSubtitle?.mode === 'intercept' ? position.displayAlign : null;
     
-    // 位置去重，避免頻繁更新
+    // 位置去重，避免頻繁更新；同位置但對齊或 region 尺寸改變時仍須重新套用
     if (this.lastPosition && 
         Math.abs(this.lastPosition.top - position.top) < 5 &&
-        Math.abs(this.lastPosition.left - position.left) < 5) {
+        Math.abs(this.lastPosition.left - position.left) < 5 &&
+        this.lastPosition.displayAlign === displayAlign &&
+        this.lastPosition.width === position.width &&
+        this.lastPosition.height === position.height) {
       return;
     }
     
-    this.lastPosition = { ...position };
+    this.lastPosition = { ...position, displayAlign };
     
     // 處理初次顯示在左上角的問題（保留原有重試機制）
     if (position.top < 10 && position.left < 10) {
@@ -489,33 +498,26 @@ class SubtitleDisplay {
       return;
     }
     
-    // 動態位置計算：直接使用播放器適配器計算的位置
-    let left = position.left;
-    let top = position.top;
-    
-    // 處理 displayAlign 對齊方式 (只對攔截模式生效)
-    if (position.displayAlign === 'after' && this.element && this.currentSubtitle?.mode === 'intercept') {
-      // 底部對齊：確保字幕出現在 region 底部 (攔截模式)
-      const contentHeight = this.element.offsetHeight || 0;
-      if (contentHeight > 0 && contentHeight < position.height) {
-        top = position.top + position.height - contentHeight;
-      }
-      this.log('攔截模式：應用 displayAlign=after 調整');
-    }
+    // region 是定位範圍，不是文字背景大小。由 flex 對齊內容，
+    // 不量測尚未顯示的文字，也不把文字高度撐成整個 region。
+    const left = position.left;
+    const top = position.top;
     
     // 設置容器尺寸和位置
     this.container.style.left = `${left}px`;
     this.container.style.top = `${top}px`;
     this.container.style.width = `${position.width}px`;
     this.container.style.height = `${position.height}px`;
+    this.container.style.flexDirection = 'column';
+    this.container.style.alignItems = 'center';
+    this.container.style.justifyContent = displayAlign === 'after' ? 'flex-end' :
+      displayAlign === 'before' ? 'flex-start' : 'center';
     
     // 確保字幕在容器內居中
     if (this.element) {
-      this.element.style.width = '100%';
-      this.element.style.height = '100%';
-      this.element.style.display = 'flex';
-      this.element.style.alignItems = 'center';
-      this.element.style.justifyContent = 'center';
+      this.element.style.width = 'auto';
+      this.element.style.height = 'auto';
+      this.element.style.flexShrink = '0';
       this.element.style.textAlign = 'center';
     }
     
@@ -1015,6 +1017,15 @@ class SubtitleDisplay {
       // 單語模式時，返回單語容器
       return this.container;
     }
+  }
+
+  // 獲取實際可互動／定位的文字元素。
+  // 單語容器是整個 TTML region，不可拿來當 hover／panel 錨點。
+  getInteractionTarget() {
+    if (this.isDualMode) {
+      return this.primaryContainer;
+    }
+    return this.element;
   }
 
   // 清理資源
