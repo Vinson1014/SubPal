@@ -554,6 +554,13 @@ class SubtitleInterceptor {
     
     this.log('停止字幕攔截模式...');
     this.isActive = false;
+    this._renderGeneration += 1;
+    dispatchInternalEvent({
+      type: 'SUBTITLE_RENDER_RESET',
+      renderGeneration: this._renderGeneration,
+      videoId: getVideoId(),
+      reason: 'interceptor-stopped'
+    });
     
     // 停止渲染循環
     this.stopRenderLoop();
@@ -2444,11 +2451,6 @@ class SubtitleInterceptor {
             isEmpty: subtitleData.isEmpty
           });
           this.callback(subtitleData);
-          
-          // 標記 SubPal 已成功送出字幕數據，允許隱藏原生字幕
-          if (dualSubtitleData.primaryText) {
-            this._hasSubpalEverShownSubtitle = true;
-          }
         }
       }
       
@@ -2777,6 +2779,7 @@ class SubtitleInterceptor {
     dispatchInternalEvent({
       type: 'SUBTITLE_READINESS_CHANGED',
       source: 'subtitle-interceptor',
+      renderGeneration: this._renderGeneration,
       reason,
       readiness,
       ...extra,
@@ -4781,10 +4784,43 @@ class SubtitleInterceptor {
   setupEventHandlers() {
     this.disposeInternalEventHandlers();
 
+    this._internalEventDisposers.push(registerInternalEventHandler('SUBTITLE_RENDERED', (event) => {
+      const context = this.getCurrentPlaybackContext();
+      if (!this.isActive || event.source !== 'ui-manager' || event.mode !== 'intercept' ||
+          event.renderGeneration !== this._renderGeneration || !event.hasPrimaryText || this._hasSubpalEverShownSubtitle) {
+        return;
+      }
+      if (event.videoId !== context.videoId) {
+        this.recordDebugEvent('UI_RENDER_ACK_REJECTED', {
+          reason: 'video-id-mismatch',
+          renderedVideoId: event.videoId,
+          contextVideoId: context.videoId,
+          renderGeneration: event.renderGeneration
+        });
+        return;
+      }
+      if (!this.getSubtitleReadinessSnapshot().primary.ready) {
+        return;
+      }
+      this._hasSubpalEverShownSubtitle = true;
+      this.dispatchSubtitleReadinessChanged('first-subtitle-rendered');
+    }));
+
     // 監聽影片 ID 變化事件
     this._internalEventDisposers.push(registerInternalEventHandler('VIDEO_ID_CHANGED', async (event) => {
       const newVideoId = event.newVideoId || event.videoId;
       const oldVideoId = event.oldVideoId;
+
+      // 換片先撤銷舊影片的 pending render；成功顯示旗標不可跨影片沿用。
+      this._renderGeneration += 1;
+      this._hasSubpalEverShownSubtitle = false;
+      this.lastRenderedSubtitle = null;
+      dispatchInternalEvent({
+        type: 'SUBTITLE_RENDER_RESET',
+        renderGeneration: this._renderGeneration,
+        videoId: newVideoId,
+        reason: 'video-id-changed'
+      });
 
       this.log(`檢測到影片切換: ${oldVideoId} -> ${newVideoId}`);
 

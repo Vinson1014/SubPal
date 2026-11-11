@@ -469,6 +469,8 @@ UIManager 維護原生 Netflix 字幕的可見性狀態，透過注入/移除 CS
 **字幕可見性同步**:
 - `syncNativeSubtitleVisibilityForSubtitle()`: 根據字幕數據與 render readiness 決定是否隱藏原生字幕
 - `SUBTITLE_READINESS_CHANGED` 事件驅動主要邏輯
+- 首句須等 `SubtitleDisplay.show()` 明確回傳 `true`，再由 UIManager 同步發出 `SUBTITLE_RENDERED`；interceptor 驗證影片與 render generation 後設定已顯示旗標，立即更新 readiness 並隱藏原生字幕，不等待下一句或投票查詢。
+- 同世代以最新 readiness 事件為準，避免非同步 cue 攜帶的舊快照恢復原生字幕；字幕間隙保留已顯示旗標，primary 失效時仍恢復原生備援。停止模式、換片與 seek 會撤銷舊 render generation；換片及停止另清除已顯示旗標。
 
 #### 3.2 SubtitleDisplay (`content/ui/subtitle-display.js`)
 

@@ -47,6 +47,7 @@ class UIManager {
     this.currentSourceSubtitle = null;
     this.currentSubtitleGeneration = null;
     this._renderGeneration = 0;
+    this._latestRenderReadiness = null;
     this.currentMode = null;
     this.nativeSubtitleHidden = false;
     this.nativeHideReason = 'not-hidden';
@@ -85,6 +86,10 @@ class UIManager {
     this.translationBridge = null;
     this.voteBridge = null;
     this._isTranslationReconciliationRunning = false;
+  }
+
+  get renderGeneration() {
+    return this._renderGeneration;
   }
 
   async initialize() {
@@ -240,12 +245,25 @@ class UIManager {
         this.log('DOM監聽模式：使用原生字幕位置:', processedSubtitle.position);
       }
       
+      // 只有實際提交顯示後才認領字幕，未就緒的 display 不可觸發原生字幕交接。
+      if (this.subtitleDisplay.show(processedSubtitle) !== true) {
+        return;
+      }
       this.currentSourceSubtitle = sourceSubtitle;
       this.currentSubtitleGeneration = renderGeneration;
       this.currentSubtitle = processedSubtitle;
 
-      // 顯示字幕
-      this.subtitleDisplay.show(processedSubtitle);
+      // 同步確認成功，讓原生字幕在同一輪渲染中隱藏，不等下一個 cue 或投票查詢。
+      if (processedSubtitle.mode === 'intercept' && processedSubtitle.text) {
+        dispatchInternalEvent({
+          type: 'SUBTITLE_RENDERED',
+          source: 'ui-manager',
+          mode: 'intercept',
+          videoId: sourceSubtitle.videoId,
+          renderGeneration,
+          hasPrimaryText: true
+        });
+      }
 
       // 檢查是否有權威投票數據，若有則更新當前字幕
       // 但若有正在進行的 pending 投票，則跳過權威覆蓋，避免樂觀 UI 被舊數據覆蓋
@@ -334,6 +352,7 @@ class UIManager {
     }
 
     this._renderGeneration = event.renderGeneration;
+    this._latestRenderReadiness = null;
     this.hideSubtitle();
     this.currentSubtitle = null;
     this.currentSourceSubtitle = null;
@@ -534,6 +553,11 @@ class UIManager {
     this.disposeInternalEventHandlers();
 
     this.internalEventDisposers.push(registerInternalEventHandler('SUBTITLE_READINESS_CHANGED', (event) => {
+      if (event.renderGeneration !== undefined && event.renderGeneration !== this._renderGeneration) {
+        this.log('略過不同世代的字幕 readiness', { incoming: event.renderGeneration, current: this._renderGeneration });
+        return;
+      }
+      this._latestRenderReadiness = event.readiness?.renderReadiness || null;
       this.syncNativeSubtitleVisibility(event.readiness?.renderReadiness, event.reason || 'subtitle-readiness-changed');
       this.handleFallbackNotification(event);
       if (event.slot === 'secondary') this.handleAcquisitionFailureNotification(event);
@@ -1226,6 +1250,9 @@ class UIManager {
   }
 
   syncNativeSubtitleVisibilityForSubtitle(subtitleData, reason = 'subtitle-data-update') {
+    if (subtitleData?.renderGeneration !== undefined && subtitleData.renderGeneration !== this._renderGeneration) {
+      return;
+    }
     if (!subtitleData) {
       this.showNativeSubtitles(`${reason}-no-subtitle-data`);
       return;
@@ -1240,7 +1267,8 @@ class UIManager {
       return;
     }
 
-    const renderReadiness = subtitleData.renderReadiness ||
+    // cue 可能在非同步替換前擷取 readiness；同世代事件才是最新權威狀態。
+    const renderReadiness = this._latestRenderReadiness || subtitleData.renderReadiness ||
       subtitleData.dualSubtitleData?.renderReadiness ||
       null;
 

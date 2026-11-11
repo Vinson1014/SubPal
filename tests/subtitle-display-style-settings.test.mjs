@@ -110,6 +110,61 @@ test('Given intercept subtitle data with dual mode disabled When shown Then prim
   assert.equal(display.element.style.textShadow, '-3px 0 0 #112233');
 });
 
+test('Given an uninitialized display When shown Then it reports failure instead of a committed render', async () => {
+  const SubtitleDisplay = await loadSubtitleDisplay();
+  const display = new SubtitleDisplay();
+  const errors = [];
+  const originalError = console.error;
+  console.error = (...args) => errors.push(args);
+
+  let committed;
+  try {
+    committed = display.show({ text: '未初始化', mode: 'dom' });
+  } finally {
+    console.error = originalError;
+  }
+
+  assert.equal(committed, false);
+  assert.equal(errors.length, 1);
+  assert.equal(display.currentSubtitle, null);
+});
+
+test('Given an initialized display When a single subtitle is committed Then show reports success', async () => {
+  const SubtitleDisplay = await loadSubtitleDisplay();
+  const display = new SubtitleDisplay();
+  display.isInitialized = true;
+  display.container = { style: {} };
+  display.element = { style: {}, textContent: '' };
+
+  const committed = display.show({ text: '單語字幕', mode: 'dom' });
+
+  assert.equal(committed, true);
+  assert.equal(display.container.style.display, 'block');
+  assert.equal(display.element.textContent, '單語字幕');
+});
+
+test('Given an initialized display When a dual subtitle is committed Then show reports success', async () => {
+  const SubtitleDisplay = await loadSubtitleDisplay();
+  const display = new SubtitleDisplay();
+  display.isInitialized = true;
+  display.primaryContainer = { style: {}, textContent: '' };
+  display.secondaryContainer = { style: {}, textContent: '' };
+
+  const committed = display.show({
+    isDualSubtitle: true,
+    dualSubtitleData: {
+      isDualModeEnabled: true,
+      primaryText: '主要字幕',
+      secondaryText: 'Secondary line'
+    }
+  });
+
+  assert.equal(committed, true);
+  assert.equal(display.isDualMode, true);
+  assert.equal(display.primaryContainer.textContent, '主要字幕');
+  assert.equal(display.secondaryContainer.textContent, 'Secondary line');
+});
+
 test('Given a fetched replacement contains HTML When rendered Then it remains literal pre-wrapped text', async () => {
   const SubtitleDisplay = await loadSubtitleDisplay();
   const display = new SubtitleDisplay();

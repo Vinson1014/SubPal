@@ -97,11 +97,11 @@ class SubtitleDisplay {
     }
   }
 
-  // 顯示字幕（統一接口）
+  // 顯示字幕（統一接口）：true 代表內容提交完成，不保證外部 CSS／遮擋下的視覺可見性。
   show(subtitleData) {
     if (!this.isInitialized) {
       console.error('字幕顯示組件未初始化');
-      return;
+      return false;
     }
     
     this.log('顯示字幕:', subtitleData);
@@ -116,6 +116,7 @@ class SubtitleDisplay {
       this.hideDualSubtitle();
       this.showSingleSubtitle(subtitleData);
     }
+    return true;
   }
 
   // 隱藏字幕

@@ -17,6 +17,7 @@
 - **常見錯誤做法**：換片直接呼叫完整 cleanup、未等待重建就 render、只保留 registry 引用便視為 ready，或在 callback 執行時重讀可能已清空的 mutable state。
 - **必要驗證提醒**：實際連續換片並確認樣式重套、manager ready、元件存在、舊 render 被淘汰、listener 不累積；無 live 證據時不得宣稱 SPA runtime 已通過。
 - **全螢幕 toast 提醒**：掛在 `body` 的通知無法靠提高 `z-index` 蓋過全螢幕 top layer。新通知須掛到目前 `document.fullscreenElement`（一般模式回到 `body`），既有通知須隨 `fullscreenchange` 搬移，cleanup 要解除 listener。以 `tests/toast-manager-fullscreen.test.mjs` 驗掛載、排隊與清理，實際瀏覽器另驗可見性。
+- **首句字幕交接提醒**：送出 callback 不等於顯示成功。原生字幕須在 display 明確提交後以同世代成功確認同步隱藏；同世代舊 cue 快照不可覆寫最新 readiness，跨世代空結果亦須在任何 show／hide 副作用前淘汰。以 `tests/ttml-acquisition-characterization.test.mjs` 的真實 coordinator→初始化事件流→UIManager 接線驗首句、pending／失敗、字幕間隙與舊回應。
 - **延伸事故**：[`netflix-spa-ui-lifecycle.md`](incidents/netflix-spa-ui-lifecycle.md)
 
 ## MV3 execution world 與 live 驗證

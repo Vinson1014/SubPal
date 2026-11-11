@@ -65,7 +65,7 @@ async function loadManager() {
     ['../system/config/config-schema.js', new vm.SyntheticModule(['SUPPORTED_LANGUAGES'], function () {
       this.setExport('SUPPORTED_LANGUAGES', SUPPORTED_LANGUAGES);
     }, { context })],
-    ['./subtitle-display.js', componentModule('SubtitleDisplay', 'show(value) { globalThis.lifecycle.renders.push(value); } hide() {}')],
+    ['./subtitle-display.js', componentModule('SubtitleDisplay', 'show(value) { globalThis.lifecycle.renders.push(value); return true; } hide() {}')],
     ['./interaction-panel.js', componentModule('InteractionPanel', 'onSubmitClick() {} onLikeClick() {} onDislikeClick() {} updateVoteDisplay() {} updatePosition(value) { globalThis.lifecycle.avoidanceUpdates.push({ panel: this, value }); } hide() {}')],
     ['./submission-dialog.js', componentModule('SubmissionDialog', 'onSubmit(callback) { globalThis.lifecycle.submissionCallback = callback; } onCancel() {} onClose() {}')],
     ['./fullscreen-handler.js', componentModule('FullscreenHandler', 'registerUIComponent() {} onFullscreenChange() {}')],

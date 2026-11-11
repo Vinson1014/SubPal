@@ -566,6 +566,7 @@ class InitializationManager {
 
     // 字幕檢測事件流
     subtitleCoordinator.onSubtitleDetected(async (subtitleData) => {
+      const renderGeneration = subtitleData.renderGeneration ?? uiManager.renderGeneration;
       try {
         // 全域開關關閉時，不顯示字幕
         if (this.configBridge.get('isEnabled') === false) {
@@ -575,11 +576,15 @@ class InitializationManager {
 
         // 處理字幕替換（如果需要）
         const processedSubtitle = await this.processSubtitleReplacement(subtitleData);
+        // 空結果也會改動原生字幕與目前 UI，必須在任何顯示／隱藏副作用之前淘汰舊世代。
+        if (renderGeneration !== uiManager.renderGeneration) {
+          return;
+        }
         uiManager.syncNativeSubtitleVisibilityForSubtitle(processedSubtitle, 'subtitle-detected');
 
         // 顯示字幕
         if (processedSubtitle && processedSubtitle.text) {
-          uiManager.showSubtitle(processedSubtitle);
+          await uiManager.showSubtitle(processedSubtitle);
         } else {
           uiManager.hideSubtitle();
         }
@@ -587,9 +592,17 @@ class InitializationManager {
       } catch (error) {
         console.error('處理字幕時出錯:', error);
 
+        if (renderGeneration !== uiManager.renderGeneration) {
+          return;
+        }
+
         // 降級顯示原始字幕
         if (subtitleData && subtitleData.text) {
-          uiManager.showSubtitle(subtitleData);
+          try {
+            await uiManager.showSubtitle(subtitleData);
+          } catch (fallbackError) {
+            console.error('原始字幕降級顯示失敗:', fallbackError);
+          }
         }
       }
     });
