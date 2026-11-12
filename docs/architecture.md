@@ -485,10 +485,9 @@ UIManager 維護原生 Netflix 字幕的可見性狀態，透過注入/移除 CS
 ```
 
 **Region 容器設計**:
-- `#subpal-region-container` 使用 `position: fixed`，由 Netflix 字幕 region 的 `left`、`top`、`width`、`height` 更新位置與大小。
-- primary 與 secondary 是獨立的 fixed subtitle containers；需要 region-based positioning 時才移入 region container。
-- 使用 Flexbox 進行垂直佈局，`displayAlign: 'after'` 對應靠下排列，其餘情況靠上排列。
-- 單語模式則使用 `#subpal-subtitle-container` 與 `.subpal-subtitle-text`。
+- `#subpal-region-container` 使用 `position: fixed`，由 Netflix 字幕 region 的 `left`、`top`、`width`、`height` 更新位置與大小；primary 與 secondary 是獨立的 fixed subtitle containers，僅雙語 region-based positioning 時移入，並以 Flexbox 垂直佈局：`displayAlign: 'after'` 靠下，其餘靠上。
+- 單語 `#subpal-subtitle-container` 是 region 定位外框，`.subpal-subtitle-text` 維持 auto 大小；容器 `pointer-events: none`、文字 `auto`。攔截模式下單語 `after` 靠下、`before` 靠上、其餘置中。
+- `getInteractionTarget()` 單語回傳文字元素、雙語回傳 primary；`getContainer()` 維持原回傳值（單語 container／雙語 primary），不改變既有全螢幕掛載流程。
 
 **字幕樣式**:
 - 支援 `fontWeight`（400/700）、`fontPreset`（system/clearSans/serif/code）
@@ -510,6 +509,8 @@ UIManager 維護原生 Netflix 字幕的可見性狀態，透過注入/移除 CS
 #### 3.3 InteractionPanel (`content/ui/interaction-panel.js`)
 
 **職責**: 顯示字幕操作面板（讚/倒讚/提交）
+
+**定位**: 優先使用 UIManager 每個 cue 傳入的 `activeTextElement` 文字 rect；不可用時依序退回可見的 primary、`subtitleData.position`。換 cue 時由 UIManager 重新定位已顯示的面板。
 
 **功能**:
 - 顯示當前字幕的投票狀態
@@ -565,15 +566,16 @@ FullscreenHandler.registerUIComponent(component, options);
 
 **職責**: 當 Netflix 控制欄出現時，自動調整字幕位置
 
-**實現**:
-```javascript
-// 監聽控制欄可見性
-const observer = new MutationObserver((mutations) => {
-  const isControlVisible = controls.clientHeight > 0;
-  const offset = isControlVisible ? -70 : 0;
-  subtitleContainer.style.transform = `translateY(${offset}px)`;
-});
-```
+**目標選擇**:
+- `getTargetElement()` 優先取目前可見的單語掛載點 `#subpal-subtitle-container`，否則取雙語 region。
+
+**避讓流程**:
+1. 每個 cue 重新查找目標並重算，即使掛載 DOM 相同也更新；模式切換換目標時先還原舊目標。
+2. 以目標內可見文字的 bounds（單語取 `.subpal-subtitle-text`，雙語合併可見子容器）與控制欄 rect 比對，不使用整個 region 外框。
+3. 有重疊才套用必要的 `translateY` 避讓；無重疊或控制欄隱藏時還原。
+4. 量測動畫中的實際位移，只讀不重寫 transform，避免中斷進行中的 transition。
+
+長期限制：避讓以 `transform` 實作且量測依目前 computed transform，其他改寫字幕 transform 的效果會與其互相影響。
 
 #### 3.7 ToastManager (`content/ui/toast-manager.js`)
 
