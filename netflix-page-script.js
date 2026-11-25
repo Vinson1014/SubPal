@@ -1789,6 +1789,55 @@
     return queryWithin(expectedPlayer, selector).some(control => isConnectedAndVisible(control) && isOwnedConnectedControl(control, expectedPlayer));
   }
 
+  const RECOMMENDATION_JUMP_MARKERS = [
+    '[data-uia="background-video-container"]',
+    '[data-uia="promoted-video"]',
+    '[data-uia="postplay-background-play"]'
+  ];
+
+  function captureRecommendationCountdownPlayer(expected) {
+    const players = findExpectedPlayer(expected);
+    if (players.length !== 1) return null;
+    const player = players[0];
+    const owner = player.closest?.('[data-uia="watch-video"]');
+    const minimized = player.closest?.('[data-uia="watch-video-player-view-minimized"]');
+    if (!isConnectedAndVisible(owner) || !isConnectedAndVisible(minimized) || !owner.contains(minimized)) return null;
+    const hasRecommendationShell = RECOMMENDATION_JUMP_MARKERS.every(selector => {
+      const markers = queryWithin(owner, selector).filter(isConnectedAndVisible);
+      return markers.length === 1 && !player.contains(markers[0]);
+    });
+    if (!hasRecommendationShell) return null;
+    const countdown = queryWithin(owner, '[data-uia="postplay-background-play-trailer"]').filter(isConnectedAndVisible);
+    return { player, canExpand: countdown.length === 1 };
+  }
+
+  async function waitForRecommendationPlayer(expected, request) {
+    const maxChecks = Math.ceil(JUMP_PLAYER_UI_RESTORE_TIMEOUT_MS / JUMP_PLAYER_UI_RESTORE_INTERVAL_MS);
+    for (let attempt = 0; attempt < maxChecks; attempt += 1) {
+      const snapshot = subtitleInterceptor.getActivePlaybackSnapshot({ preferFreshApi: true });
+      const error = validateJumpSnapshot(snapshot, expected, request);
+      if (error) return { error };
+
+      const players = findExpectedPlayer(expected);
+      if (players.length === 1) {
+        const player = players[0];
+        const media = queryWithin(player, 'video').filter(isConnectedAndVisible);
+        const rect = media.length === 1 && !media[0].ended ? media[0].getBoundingClientRect?.() : null;
+        const mainView = rect && rect.width >= window.innerWidth * 0.8 && rect.height >= window.innerHeight * 0.8;
+        const nativeControl = (selector) => queryWithin(player, selector).some(control =>
+          isOwnedConnectedControl(control, player) && isConnectedAndVisible(control)
+        );
+        if (mainView && !RECOMMENDATION_JUMP_MARKERS.some(selector => queryWithin(document, selector).some(isConnectedAndVisible)) &&
+          nativeControl('[data-uia="timeline"]') &&
+          nativeControl('[data-uia="control-play-pause"], [data-uia^="control-play-pause-"]')) {
+          return { success: true, status: 'restored', reason: 'player-ui-restored', activated: true };
+        }
+      }
+      if (attempt + 1 < maxChecks) await new Promise(resolve => setTimeout(resolve, JUMP_PLAYER_UI_RESTORE_INTERVAL_MS));
+    }
+    return { error: createJumpFailure('recommendation-player-not-restored', '無法退出推薦畫面，未能確認原片播放器已恢復。', request) };
+  }
+
   async function restoreTypeANextEpisodePlayerUi(expected, request, typeANextEpisodeCapture) {
     const creditsSelector = 'button[data-uia="watch-credits-seamless-button"]';
     const nextEpisodeSelector = 'button[data-uia="next-episode-seamless-button"]';
@@ -2006,20 +2055,39 @@
       }
     }
 
+    const typeANextEpisodeCapture = captureTypeANextEpisodePlayer(expected);
+    const recommendation = typeANextEpisodeCapture ? null : captureRecommendationCountdownPlayer(expected);
+    if (recommendation) {
+      if (!recommendation.canExpand) {
+        return createJumpFailure('recommendation-countdown-ended', '推薦倒數已結束，字幕任務已收起。', request);
+      }
+      // 推薦倒數時先展開原片；只 seek 小播放器不會退出 Netflix 的倒數。
+      try {
+        recommendation.player.click();
+      } catch {
+        return createJumpFailure('recommendation-player-not-restored', '無法退出推薦畫面。', request);
+      }
+      const restored = await waitForRecommendationPlayer(expected, request);
+      if (restored.error) return restored.error;
+      videoPlayer = getNetflixPlayerAPI()?.videoPlayer?.getVideoPlayerBySessionId?.(expected.sessionId);
+      if (String(videoPlayer?.getMovieId?.()) !== expected.videoId || typeof videoPlayer?.seek !== 'function') {
+        return createJumpFailure('player-unavailable', undefined, request);
+      }
+    }
+
     // 在取得 player 後再次確認，避免 session 在 dispatch 與 seek 之間切換。
     const beforeSeekSnapshot = subtitleInterceptor.getActivePlaybackSnapshot({ preferFreshApi: true });
     const beforeSeekError = validateJumpSnapshot(beforeSeekSnapshot, expected, request);
     if (beforeSeekError) return beforeSeekError;
 
     const targetMilliseconds = Math.min(
-      Math.max(expected.targetTimestamp * 1000, 0),
+      Math.max(expected.targetTimestamp * 1000 - (recommendation ? 3000 : 0), 0),
       beforeSeekSnapshot.duration
     );
     if (!Number.isFinite(targetMilliseconds)) {
       return createJumpFailure('invalid-target-timestamp', '時間點資料無效，請再試一次。', request);
     }
 
-    const typeANextEpisodeCapture = captureTypeANextEpisodePlayer(expected);
     try {
       await Promise.resolve(videoPlayer.seek(targetMilliseconds));
     } catch (error) {
@@ -2038,7 +2106,10 @@
       const postPlayer = postApi?.videoPlayer?.getVideoPlayerBySessionId?.(expected.sessionId) || null;
       const postTime = typeof postPlayer?.getCurrentTime === 'function' ? postPlayer.getCurrentTime() : afterSeekSnapshot.currentTime;
       if (Number.isFinite(postTime) && Math.abs(postTime - targetMilliseconds) <= 1000) {
-        const playerUiRestore = await restorePlayerUiAfterVerifiedJump(expected, request, typeANextEpisodeCapture);
+        const recommendationRestore = recommendation ? await waitForRecommendationPlayer(expected, request) : null;
+        const playerUiRestore = recommendationRestore?.error
+          ? { success: false, status: 'failed', reason: recommendationRestore.error.reason, activated: true }
+          : recommendationRestore ?? await restorePlayerUiAfterVerifiedJump(expected, request, typeANextEpisodeCapture);
         const verifiedSnapshot = {
           videoId: afterSeekSnapshot.playerApiVideoId,
           sessionId: afterSeekSnapshot.selectedSessionId,

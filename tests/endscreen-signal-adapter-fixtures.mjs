@@ -99,7 +99,7 @@ export function createHarness({ context = createContext(), media = {}, markers =
 }
 
 export function start(Adapter, harness) {
-  const adapter = new Adapter({ document: harness.document, Observer: FakeObserver, schedule: harness.scheduler.schedule, cancel: harness.scheduler.cancel, getContext: harness.context, controller: harness.controller });
+  const adapter = new Adapter({ document: harness.document, Observer: FakeObserver, schedule: harness.scheduler.schedule, cancel: harness.scheduler.cancel, getContext: harness.context, controller: harness.controller, onRecommendationCountdownEnded: harness.onRecommendationCountdownEnded });
   adapter.start();
   return adapter;
 }

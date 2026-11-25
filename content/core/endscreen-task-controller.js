@@ -1,5 +1,3 @@
-const TYPE_B_ENDSCREEN_TASKS_ENABLED = false;
-
 class EndscreenTaskController {
   constructor({ clock, schedule, sendMessage, onTasks, languageCode, debounceMs = 500 }) {
     if (typeof clock !== 'function' || typeof schedule !== 'function' || typeof sendMessage !== 'function' || typeof onTasks !== 'function') {
@@ -36,13 +34,15 @@ class EndscreenTaskController {
 
     const now = this.clock();
     const pending = this.pendingConfirmation;
-    if (pending && pending.contextKey === contextKey && now - pending.observedAt <= this.debounceMs) {
+    const variant = observation.variant;
+    if (pending && pending.contextKey === contextKey && pending.variant === variant && now - pending.observedAt <= this.debounceMs) {
       pending.confirmed = true;
       return;
     }
 
     const confirmation = {
       contextKey,
+      variant,
       context: Object.assign(Object.create(Object.getPrototypeOf(context)), context),
       observedAt: now,
       confirmed: false
@@ -51,7 +51,7 @@ class EndscreenTaskController {
     this.schedule(() => {
       if (this.pendingConfirmation !== confirmation || !confirmation.confirmed) return;
       this.pendingConfirmation = null;
-      this.requestTasks(confirmation.context, confirmation.contextKey, this.contextGeneration);
+      this.requestTasks(confirmation.context, confirmation.contextKey, this.contextGeneration, confirmation.variant);
     }, this.debounceMs);
   }
 
@@ -85,10 +85,10 @@ class EndscreenTaskController {
     if (!this.isTrustedContext(context) || !hasValidSnapshot) return false;
 
     if (observation.variant === 'type-b') {
-      if (!TYPE_B_ENDSCREEN_TASKS_ENABLED) return false;
       return (
         (snapshot.state === 'playing' || snapshot.state === 'paused') &&
-        observation.evidence?.promotedPreview === true
+        observation.evidence?.promotedPreview === true &&
+        observation.evidence?.recommendationCountdown === true
       );
     }
     if (observation.variant === 'type-a-next-episode') {
@@ -114,7 +114,7 @@ class EndscreenTaskController {
     return `${context?.videoId ?? ''}|${context?.sessionId ?? ''}|${context?.epoch ?? ''}`;
   }
 
-  requestTasks(context, contextKey, generation) {
+  requestTasks(context, contextKey, generation, variant) {
     this.lastFinishedContexts.add(contextKey);
     const message = Object.assign(Object.create(Object.getPrototypeOf(context)), {
       type: 'GET_CROWDSOURCING_TASKS',
@@ -125,7 +125,7 @@ class EndscreenTaskController {
     return this.sendMessage(message)
       .then((response) => {
         if (generation !== this.contextGeneration || !Array.isArray(response?.tasks)) return;
-        this.onTasks(response.tasks, context);
+        this.onTasks(response.tasks, context, variant);
       })
       .catch(() => null);
   }

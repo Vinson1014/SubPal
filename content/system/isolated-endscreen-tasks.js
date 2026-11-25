@@ -44,6 +44,7 @@ class IsolatedEndscreenTasks {
     this.routeGeneration = 0;
     this.routeVideoId = null;
     this.lastTrustedWatchContext = null;
+    this.recommendationReview = null;
     this.started = false;
     this.startPromise = null;
     this.lifecycleGeneration = 0;
@@ -131,8 +132,14 @@ class IsolatedEndscreenTasks {
         debounceMs: 500,
         languageCode,
         sendMessage: () => this.requestCurrentTasks(languageCode, lifecycle),
-        onTasks: (tasks, context) => {
+        onTasks: (tasks, context, variant) => {
           if (!this.isCurrentLifecycle(lifecycle) || this.panel !== panel) return;
+          if (variant === 'type-b') {
+            if (!tasks.length || !adapter?.isRecommendationCountdownActive(context)) return;
+            this.recommendationReview = { context, opening: false, opened: false, expired: false };
+          } else {
+            this.recommendationReview = null;
+          }
           tasks.length > 0 ? panel.show(tasks, context) : panel.hide();
         }
       });
@@ -144,6 +151,14 @@ class IsolatedEndscreenTasks {
         cancel: this.cancel,
         getContext: () => this.getContext(),
         controller,
+        onRecommendationCountdownEnded: () => {
+          if (!this.isCurrentLifecycle(lifecycle) || this.panel !== panel || this.controller !== controller) return;
+          controller.handleInternalEvent({ type: 'ENDSCREEN_INACTIVE' });
+          const review = this.recommendationReview;
+          if (!review || review.opened) return;
+          review.expired = true;
+          if (!review.opening) this.dismissExpiredRecommendationReview(review);
+        },
         onInactive: () => {
           if (!this.isCurrentLifecycle(lifecycle) || this.panel !== panel || this.controller !== controller) return;
           if (panel.isVisible) return;
@@ -223,11 +238,40 @@ class IsolatedEndscreenTasks {
   }
 
   async handlePanelAction(panel, lifecycle, payload) {
-    return this.actionCoordinator.handlePanelAction(panel, lifecycle, payload);
+    const review = this.recommendationReview;
+    if (payload?.intent !== 'jump-to-timecode' || !review || review.opened ||
+      !this.isCurrentLifecycle(lifecycle) || this.panel !== panel) {
+      return this.actionCoordinator.handlePanelAction(panel, lifecycle, payload);
+    }
+    if (review.expired || !this.adapter?.isRecommendationCountdownActive(review.context)) {
+      this.dismissExpiredRecommendationReview(review);
+      return { status: 'error', error: '推薦倒數已結束，字幕任務已收起。' };
+    }
+
+    review.opening = true;
+    try {
+      const result = await this.actionCoordinator.handlePanelAction(panel, lifecycle, payload);
+      review.opened = result?.status === 'success';
+      return result;
+    } finally {
+      review.opening = false;
+      if (!review.opened && (review.expired || !this.adapter?.isRecommendationCountdownActive(review.context))) {
+        this.dismissExpiredRecommendationReview(review);
+      }
+    }
+  }
+
+  dismissExpiredRecommendationReview(review) {
+    if (this.recommendationReview !== review) return;
+    this.recommendationReview = null;
+    this.routeGeneration += 1;
+    this.closePendingSubmission('推薦倒數已結束，字幕任務已收起。');
+    this.panel?.hide();
   }
 
   handlePanelDismiss(panel, lifecycle) {
     if (!this.isCurrentLifecycle(lifecycle) || this.panel !== panel) return;
+    this.recommendationReview = null;
     this.routeGeneration += 1;
     this.actionCoordinator.cancelPending('任務已關閉，請再試一次。');
   }
@@ -314,6 +358,7 @@ class IsolatedEndscreenTasks {
     this.controller = null;
     this.panel = null;
     this.lastTrustedWatchContext = null;
+    this.recommendationReview = null;
     this.stopAdapter(adapter);
     this.cleanupPanel(panel);
     this.cleanupOwnedPlayback();
@@ -409,6 +454,7 @@ class IsolatedEndscreenTasks {
     const nextVideoId = this.toRouteVideoId(videoId) ?? this.getVideoId();
     if (nextVideoId === this.routeVideoId) return;
     this.lastTrustedWatchContext = null;
+    this.recommendationReview = null;
     this.routeVideoId = nextVideoId;
     this.routeGeneration += 1;
     this.controller?.handleInternalEvent({ type: 'VIDEO_ID_CHANGED', newVideoId: nextVideoId });

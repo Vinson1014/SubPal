@@ -183,7 +183,7 @@ test('Given a task request is pending When the endscreen becomes inactive Then i
   assert.equal(requestCount, 1, 'inactive signal 不應清除 once-per-context 完成狀態');
 });
 
-test('Given type-b state-b-recommendation-trailer evidence When it is temporarily disabled and confirmed twice Then it sends no requests or task batches', async () => {
+test('Type B does not fetch during the recommendation trailer', async () => {
   const { controller, scheduler, sentMessages, taskBatches } = createController(EndscreenTaskController);
 
   controller.observe(typeBObservation());
@@ -195,10 +195,11 @@ test('Given type-b state-b-recommendation-trailer evidence When it is temporaril
   assert.deepEqual(taskBatches, []);
 });
 
-test('Given type-b state-a-recommendation-countdown evidence When it is temporarily disabled and confirmed twice Then it sends no requests or task batches', async () => {
+test('Type B fetches only while the original player is available in the recommendation countdown', async () => {
   const { controller, scheduler, sentMessages, taskBatches } = createController(EndscreenTaskController);
   const countdownTypeBObservation = typeBObservation(createContext(), {
-    snapshot: { currentTime: 15, duration: 63, state: 'paused' }
+    snapshot: { currentTime: 15, duration: 63, state: 'paused' },
+    evidence: { promotedPreview: true, recommendationCountdown: true }
   });
 
   controller.observe(countdownTypeBObservation);
@@ -206,8 +207,8 @@ test('Given type-b state-a-recommendation-countdown evidence When it is temporar
   scheduler.advance(500);
   await Promise.resolve();
 
-  assert.deepEqual(sentMessages, []);
-  assert.deepEqual(taskBatches, []);
+  assert.equal(sentMessages.length, 1);
+  assert.deepEqual(taskBatches, [{ tasks: [{ taskID: 'task-1' }], context: createContext() }]);
 });
 
 test('Given stale type-b markers at terminal media When they are observed Then they never request tasks', async () => {

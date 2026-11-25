@@ -28,7 +28,8 @@ function harness(pathname = '/watch/82147770', {
   endscreenTasksEnabled = true,
   persistence = 'resolve',
   initialize = 'resolve',
-  getCurrentContext = null
+  getCurrentContext = null,
+  playback = null
 } = {}) {
   const requests = [];
   const shown = [];
@@ -51,6 +52,8 @@ function harness(pathname = '/watch/82147770', {
   let panelInitializes = 0;
   let panelCleanups = 0;
   let optOutCallback = null;
+  let actionCallback = null;
+  let countdownActive = true;
   let activePanel = null;
   let unsubscribeCalls = 0;
   const panelConfigSources = [];
@@ -102,6 +105,7 @@ function harness(pathname = '/watch/82147770', {
   const taskSystem = new IsolatedEndscreenTasks({
     document: {}, Observer: class {}, location: { pathname },
     configManager,
+    playback,
     schedule: () => 0, cancel: () => {}, clock: () => 0,
     sendMessage(message) { requests.push(message); return request; },
     playbackContextManager: {
@@ -125,6 +129,7 @@ function harness(pathname = '/watch/82147770', {
       constructor(options) { this.options = options; }
       start() { adapterStarts += 1; events.push('adapter:start'); }
       stop() { adapterStops += 1; events.push('adapter:stop'); }
+      isRecommendationCountdownActive() { return countdownActive; }
     },
     Controller: class {
       constructor(options) {
@@ -171,6 +176,7 @@ function harness(pathname = '/watch/82147770', {
         events.push('panel:hide');
       }
       onOptOut(callback) { optOutCallback = callback; }
+      onAction(callback) { actionCallback = callback; }
       setActionState(state) {
         this.actionState = state;
         events.push(`panel:state:${state}`);
@@ -208,6 +214,20 @@ function harness(pathname = '/watch/82147770', {
     panelConfigSources,
     configManager,
     configWrites,
+    showRecommendationTasks(tasks = [{ taskID: 'candidate' }]) {
+      taskSystem.controller.options.onTasks(tasks, taskSystem.getContext(), 'type-b');
+    },
+    endRecommendationCountdown() {
+      countdownActive = false;
+      taskSystem.adapter.options.onRecommendationCountdownEnded();
+    },
+    requestJump() {
+      const { videoId, sessionId, epoch } = taskSystem.getContext();
+      return actionCallback({
+        intent: 'jump-to-timecode', expected: { videoId, sessionId, epoch, targetTimestamp: 20 },
+        controlId: 'test-control', requestId: 'trusted-click', issuedAt: 0
+      });
+    },
     requestOptOut(payload = { task: { taskID: 'opt-out' }, context: { videoId: '82147770' } }) {
       activePanel.confirmationVisible = true;
       return optOutCallback?.({
@@ -247,6 +267,34 @@ function harness(pathname = '/watch/82147770', {
     },
     resolveRequest
   };
+}
+
+test('An unattended Type B card is dismissed at countdown end and a late task response cannot reopen it', async () => {
+  const h = harness();
+  await h.taskSystem.start();
+  h.showRecommendationTasks();
+  assert.equal(h.activePanel.isVisible, true);
+  h.endRecommendationCountdown();
+  assert.equal(h.activePanel.isVisible, false);
+  h.showRecommendationTasks();
+  assert.equal(h.activePanel.isVisible, false);
+});
+
+for (const status of ['success', 'partial']) {
+  test(`A Type B jump already in flight survives countdown exit only if playback is restored (${status})`, async () => {
+    let finish;
+    const playback = { perform: () => new Promise(resolve => { finish = resolve; }) };
+    const h = harness('/watch/82147770', { playback });
+    await h.taskSystem.start();
+    h.showRecommendationTasks();
+    const jump = h.requestJump();
+    h.endRecommendationCountdown();
+    assert.equal(h.activePanel.isVisible, true);
+    finish({ ok: true, value: { variant: 'jump-to-timecode', status } });
+    assert.equal((await jump).status, status);
+    assert.equal(h.activePanel.isVisible, status === 'success');
+    if (status === 'success') assert.equal(h.activePanel.tasks[0].taskID, 'candidate');
+  });
 }
 
 test('Given a trusted watch context was captured for the current route When Netflix switches to a background preview session Then the watch context remains available', () => {

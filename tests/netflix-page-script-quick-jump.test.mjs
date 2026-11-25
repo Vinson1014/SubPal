@@ -54,6 +54,9 @@ function createPageHarness({
   let creditsQueries = 0;
   let activeExpectedPlayer = null;
   let hasSeeked = false;
+  const playbackActions = [];
+  let recommendationExpanded = false;
+  const showsPreview = () => playerUi.previewLike === true && !recommendationExpanded;
   const playPauseSelector = playerUi.playPauseSelector || 'control-play-pause';
   const typeANextEpisodeCtasLive = () => playerUi.nextEpisode === true && !hasSeeked && playerUi.typeANextEpisodeCtasLiveAfterSeek !== false;
   const controlsStandardReady = () => playerUi.controlsStandard === true &&
@@ -61,6 +64,19 @@ function createPageHarness({
   const mediaSettled = () => !playerUi.mediaSettlesAfterPlayerChecks || playerWrapperQueries >= playerUi.mediaSettlesAfterPlayerChecks;
   const expectedPlayer = {
     isConnected: playerUi.absentExpectedWrapper !== true,
+    getClientRects: () => [{}],
+    closest(selector) {
+      if (!playerUi.recommendationCountdown) return null;
+      if (selector === '[data-uia="watch-video"]') return watchVideo;
+      if (selector === '[data-uia="watch-video-player-view-minimized"]') return minimizedElement;
+      return null;
+    },
+    click() {
+      playbackActions.push('expand-original');
+      if (!playerUi.expandRecommendation) return;
+      recommendationExpanded = true;
+      playerUi.controlsStandard = true;
+    },
     getAttribute: (name) => name === 'data-videoid' ? videoId : name === 'data-uia' ? 'player' : null,
     querySelector(selector) {
       if (selector === 'video') return playerUi.mediaMissingWithinExpected ? null : mediaElement;
@@ -80,6 +96,9 @@ function createPageHarness({
       return null;
     },
     querySelectorAll(selector) {
+      if (selector === '[data-uia="control-play-pause"], [data-uia^="control-play-pause-"]') {
+        return controlsStandardReady() ? [playPauseControl] : [];
+      }
       const element = this.querySelector(selector);
       return element ? [element] : [];
     },
@@ -112,14 +131,27 @@ function createPageHarness({
     ['[data-uia="promoted-video"]', 'promoted-video'],
     ['[data-uia="postplay-background-play"]', 'postplay-background-play']
   ].map(([selector, uia]) => [selector, {
-    isConnected: playerUi.previewLike === true,
+    get isConnected() { return showsPreview(); },
     getAttribute: (name) => name === 'data-uia' ? uia : null,
-    getClientRects: () => playerUi.previewLike === true ? [{}] : [],
+    getClientRects: () => showsPreview() ? [{}] : [],
     contains: () => false
   }]));
+  const watchVideo = {
+    isConnected: true,
+    getClientRects: () => [{}],
+    contains: (node) => node === minimizedElement || node === activeExpectedPlayer || [...previewMarkers.values()].includes(node),
+    querySelectorAll(selector) {
+      if (!showsPreview()) return [];
+      if (selector === '[data-uia="postplay-background-play-trailer"]') {
+        return playerUi.countdownEnded ? [] : [previewMarkers.get('[data-uia="postplay-background-play"]')];
+      }
+      return previewMarkers.has(selector) ? [previewMarkers.get(selector)] : [];
+    }
+  };
   const mediaElement = {
     get isConnected() { return playerUi.mediaMissingWithinExpected !== true && mediaSettled(); },
     get ended() { return playerUi.mediaEnded === true || !mediaSettled(); },
+    getBoundingClientRect: () => ({ width: recommendationExpanded ? 1920 : 400, height: recommendationExpanded ? 945 : 210 }),
     getClientRects: () => mediaSettled() ? [{}] : []
   };
   const minimizedElement = {
@@ -226,6 +258,7 @@ function createPageHarness({
     },
     seek: (milliseconds) => {
       seekCalls.push(milliseconds);
+      playbackActions.push('seek');
       currentTimeMs = milliseconds;
       hasSeeked = true;
       if (playerUi.nextEpisode === true && playerUi.typeANextEpisodeCtasLiveAfterSeek !== true) {
@@ -265,6 +298,8 @@ function createPageHarness({
     }
   };
   const window = {
+    innerWidth: 1920,
+    innerHeight: 945,
     netflix: apiAvailable ? { appContext: { state: { playerApp: { getAPI: () => api } } } } : null,
     location,
     history,
@@ -329,7 +364,7 @@ function createPageHarness({
     querySelectorAll(selector) {
       if (previewMarkers.has(selector)) {
         const marker = previewMarkers.get(selector);
-        return playerUi.previewLike === true ? [marker] : [];
+        return showsPreview() ? [marker] : [];
       }
       if (selector === '[data-uia="watch-video-player-view-minimized"]') {
         const markers = [];
@@ -433,6 +468,7 @@ function createPageHarness({
     selectedPlayer,
     otherPlayer,
     seekCalls,
+    playbackActions,
     otherSeekCalls,
     responses,
     responseTargetOrigins,
@@ -1882,4 +1918,41 @@ test('Given a non-Type A next-episode preview-like DOM When a trusted jump conve
   assert.deepEqual(harness.seekCalls, [12500]);
   assert.equal(harness.creditsClickCount, 0);
   assert.equal(harness.nextEpisodeClickCount, 0);
+});
+
+test('A countdown jump expands the original player before seeking three seconds before the subtitle', async () => {
+  const harness = createPageHarness({ playerUi: {
+    previewLike: true, recommendationCountdown: true, minimized: true,
+    markerLayout: 'ancestor', expandRecommendation: true, creditsMissing: true
+  } });
+  trustedJump(harness);
+  await settlePageCommand();
+
+  const result = harness.responses.at(-1);
+  assert.equal(result?.status, 'success', JSON.stringify(result));
+  assert.deepEqual(harness.playbackActions, ['expand-original', 'seek']);
+  assert.deepEqual(harness.seekCalls, [9500]);
+});
+
+test('If the countdown does not exit, a jump never seeks into the small player', async () => {
+  const harness = createPageHarness({ playerUi: {
+    previewLike: true, recommendationCountdown: true, minimized: true,
+    markerLayout: 'ancestor', creditsMissing: true
+  } });
+  trustedJump(harness);
+  await settlePageCommand();
+
+  assert.equal(harness.responses.at(-1)?.reason, 'recommendation-player-not-restored');
+  assert.deepEqual(harness.playbackActions, ['expand-original']);
+});
+
+test('A late click cannot expand or seek the original once recommendation countdown controls are gone', async () => {
+  const harness = createPageHarness({ playerUi: {
+    previewLike: true, recommendationCountdown: true, countdownEnded: true, minimized: true, markerLayout: 'ancestor', creditsMissing: true
+  } });
+  trustedJump(harness);
+  await settlePageCommand();
+
+  assert.equal(harness.responses.at(-1)?.reason, 'recommendation-countdown-ended');
+  assert.deepEqual(harness.playbackActions, []);
 });

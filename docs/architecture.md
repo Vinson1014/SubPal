@@ -1651,12 +1651,12 @@ function refreshJwtTokenOnce() {
 
 固定 taxonomy 與 runtime truth：
 
-- `type-a-next-episode`：有下一集的 end-screen。runtime observation 以這個 label 表示，畫面上的片尾任務 card 只在這個狀態啟用。
+- `type-a-next-episode`：有下一集的 end-screen。runtime observation 以這個 label 表示。
 - `type-b`：沒有下一集的 shared label。runtime observation 也會使用這個 label，作為推薦流程的共同外層名稱，而不是再使用舊式拆分命名。
 - `state-a-recommendation-countdown`：Type B 的倒數階段，原影片 mini player 仍在，推薦海報與倒數同時可見。
 - `state-b-recommendation-trailer`：Type B 的推薦預告階段，原影片 mini player 已離開，畫面轉為播放推薦預告。
 
-目前 runtime 只觀察 `type-a-next-episode` 與 shared `type-b` label。Type B 的 card acquisition 與 rendering 已刻意停用，因為推薦流程的 UX 仍未定案，現在不把它當成可啟用的產品路徑。
+Type B 只在推薦倒數期間查詢及顯示卡片。倒數結束不暫停推薦、不重開原片；未進入審查的卡片會收起。
 
 #### 5.2 後端計算任務 API
 
@@ -1730,10 +1730,10 @@ function refreshJwtTokenOnce() {
 
 1. **啟動門檻**：讀取 `crowdsourcing.endscreenTasksEnabled`；若為 `false` 則完全不初始化，產生零偵測與零網路請求。
 2. **播放上下文**：可選擇持有獨立的 `PlaybackContextManager` 實例，透過診斷快照取得真實的 `videoId + watch-* sessionId + epoch`。推薦預覽切成 `background-*` session 時，只沿用同一路由、videoId 相符的最後可信 watch context，不把推薦影片歸為原影片任務。
-3. **片尾偵測**：`EndscreenSignalAdapter` 監聽 DOM 與 media 事件。runtime 會把 `type-a-next-episode` 視為 Type A，並把 `type-b` 視為共享推薦流程 label。Type B 只保留結構觀察，不啟動 card acquisition 或 rendering。`state-a-recommendation-countdown` 以同一個 `watch-video` 下可見的 `background-video-container`、`promoted-video`、`postplay-background-play` 與 shared recommendation shell DOM 為結構證據，允許倒數期間的 paused media；`state-b-recommendation-trailer` 則代表預告已接手播放。
+3. **片尾偵測**：`EndscreenSignalAdapter` 監聽 DOM 與 media 事件。Type B 必須在同一個 `watch-video` 下辨識推薦畫面、仍可見的倒數控制，以及屬於原片的縮小播放器。以原片的 media 判斷播放狀態，允許倒數期間暫停及推薦預覽的 media 同時掛載。預告接手後不發出新的任務查詢。
 4. **去抖與一次性**：`EndscreenTaskController` 以 `videoId|sessionId|epoch` 為 key 記錄 `lastFinishedContexts`，每次符合條件的片尾只觸發一次任務請求。
 5. **面板與動作**：`EndscreenTaskPanel` 渲染任務卡片；`EndscreenActionCoordinator` 處理投票、提交與 timecode 跳轉。僅 submit、vote 與 better-translation 路徑攜帶 `resolutionContext`（`taskID`、`targetType`、`action`、`slotKey`、`timestamp`）；quick-jump 使用預期的 `videoId`/`sessionId`/`epoch` 加上 trusted-click 請求封包，不帶 `resolutionContext`。
-6. **生命週期清理與可見 ownership**：尚未顯示的 acquisition 仍可因 `ENDSCREEN_INACTIVE` 被取消並拒絕晚到的任務；但同一 `/watch/<videoId>` 與同一 active video 上已可見的卡片，必須保留其 DOM、pending action 與 action controller。一般 inactive 訊號經 500ms 重新確認時，若 shared recommendation shell DOM 仍存在則保留面板；同 route/video 的短暫 inactivity 與 seek aftermath 也不會隱藏或取消已可見卡片。硬 teardown 僅由明確 X 關閉、成功 opt-out、route/video/next-episode 變更、離開 `/watch`、`cleanup()` 或 `dispose()` 觸發。`VIDEO_ID_CHANGED` 會以事件中的純數字 video ID 立即失效舊卡片，不依賴 SPA URL 已先完成更新；稍後 URL 收斂時維持冪等，不重複 teardown。
+6. **生命週期清理與可見 ownership**：一般 inactive 訊號經 500ms 重新確認，只取消未完成的 acquisition，不拆除同 route/video 已可見的卡片。Type B 倒數結束是獨立訊號：拒絕晚到的任務並收起卡片；已在處理的時間碼操作等到結果，只有成功回到原片並完成跳轉才保留同一題。不論類型，X 關閉、成功 opt-out、換片、離開 `/watch` 或 cleanup 一律清除舊卡。`VIDEO_ID_CHANGED` 會使用事件中的純數字 video ID 立即失效舊卡，不依賴 SPA URL 的更新時機。
 
 Isolated world 與 MAIN world 的分工：
 
@@ -1753,7 +1753,7 @@ Timecode 跳轉是唯一需要 MAIN/page world 參與的片尾任務行為，且
 2. **信任上下文比對**：命令攜帶預期的 `videoId`、`sessionId`、`epoch`、`targetTimestamp`；page script 驗證當前 context 與預期一致才繼續。
 3. **秒轉毫秒只做一次**：任務的 `timestamp` 以秒為單位，在 `videoPlayer.seek(ms)` 前於 page script 內乘以 `1000` 並 clamp 到目前 duration。
 4. **有界驗證**：seek 前後進行身份與時間收斂檢查，若影片切換、session 不符或時間未收斂則 fail closed。
-5. **原生播放器 UI 還原**：seek 成功後，若 Netflix 進入 minimized end-screen 導致控制項不可用，page script 會在預期 player 容器內尋找 credits 控制鈕並點擊一次。驗證只接受同一個唯一預期 player 內可見且 owned 的 `[data-uia="controls-standard"]`、timeline、play/pause control，或保留的 legacy `[data-uia="player-controls"]` fallback，作為恢復成功證據；其他 player 的全域控制項不能證明成功。若無法安全還原則回傳 `partial` 狀態並讓使用者使用原生控制。
+5. **原生播放器 UI 還原**：Type A 延續 seek 後的 credits 控制還原流程。Type B 必須在倒數結束前點擊，先展開已驗證的原片播放器，再 seek 到字幕前 3 秒（不足 3 秒從開頭開始）。跳轉前後都要求原片在主畫面、推薦介面已退出，且能看見原片所屬的時間軸與播放控制；其他播放器的控制項不能證明成功。
 
 Quick-jump 是獨立於提交與投票的動作：它只 dispatch `jump-to-timecode`，不提交翻譯、不投票，也不攜帶 submit/vote 用的 `resolutionContext`。面板上的 `跳至 HH:MM` 仍使用 native button 與可信使用者點擊/播放 context guard；不會因 seek 自動關閉卡片。
 
@@ -1770,12 +1770,12 @@ Quick-jump 是獨立於提交與投票的動作：它只 dispatch `jump-to-timec
 
 #### 5.6 面板佈局與回應式行為
 
-`EndscreenTaskPanel` 目前只啟用 Type A-specific 的面板定位，固定於播放器左下角，避開 Netflix 主要的「下一集」CTA；Type B 的布局仍停用且未解決：
+Type A 與 Type B 共用 `EndscreenTaskPanel`，固定於播放器左下角：
 
 - 預設 `left: 24px`；最大寬度 `min(380px, calc(100vw - 48px))`；最小寬度 `min(280px, calc(100vw - 48px))`。
 - 窄 viewport（寬度 <= 640px）時底部提高，避免覆蓋行動版控制列。
 - `跳至 HH:MM` 是 action bar 前的 full-width quiet native button；timestamp 缺失、負值或非有限時 disabled。`下一題` 僅在兩個以上任務時顯示，採 modulo 循環並在正常/回繞後把 focus 還給新按鈕；單一任務省略此控制。loading 僅 disable next/action controls，success 或 error 會重新啟用。
-- `提交翻譯` 或候選任務的 vote controls 依任務類型保留 primary action hierarchy，與次要動作保持 `8px` 間距；不渲染舊的 not-now/skip control。現階段啟用的 panel placement 只針對 Type A，Type B layout 仍停用且未定案。
+- `提交翻譯` 或候選任務的 vote controls 依任務類型保留 primary action hierarchy，與次要動作保持 `8px` 間距；不渲染舊的 not-now/skip control。
 - 面板使用 `box-sizing: border-box`、`overflow: hidden`、圓角與 backdrop blur，確保在 390px 寬度下仍完整位於視口內（左邊界 24px、右邊界不低於 24px）。
 - 所有任務文字皆透過 `textContent` 寫入，不使用 `innerHTML`，防止字幕內容中的惡意標記被執行。
 
@@ -2176,7 +2176,7 @@ POST   /replacement-events  # 提交替換事件（批量）
 
 - 文件契約檢查使用 `tests/architecture-documentation-contract.test.mjs`，對照目前 source-backed 字串與文檔內容。
 - Node 測試命令是 `node --experimental-vm-modules --test tests/*.test.mjs`。
-- 仍需 live trace 的診斷債主要在 Netflix 播放會話切換、`subpal-page-script-ready` 失敗重試，以及片尾任務 Type B 的停用路徑，文件只保留現況描述，不把未驗證的推測寫成結論。
+- 仍需 live trace 的診斷債主要在 Netflix 播放會話切換與 `subpal-page-script-ready` 失敗重試；文件不把未驗證的推測寫成結論。
 
 ### C. 第三方依賴
 

@@ -99,6 +99,35 @@ test('Given the type-b recommendation shell is visible during its state-a-recomm
   assert.equal(harness.observations[0]?.snapshot?.state, 'paused');
 });
 
+test('Type B countdown ends once when the countdown control disappears, even if the promoted trailer shell stays', async () => {
+  const Adapter = await loadAdapter();
+  const harness = createHarness({
+    media: { currentTime: 21, duration: 63, ended: false },
+    markers: [{ uia: 'background-video-container' }, { uia: 'promoted-video' }, { uia: 'postplay-background-play' }]
+  });
+  const [root] = harness.roots;
+  root.dataset.uia = 'watch-video';
+  const original = root.append(new FakeNode({ uia: 'watch-video-player-view-minimized' })).append(new FakeNode({ uia: 'player' }));
+  original.getAttribute = name => name === 'data-videoid' ? harness.context().videoId : null;
+  root.children.splice(root.children.indexOf(harness.video), 1);
+  original.append(harness.video);
+  harness.markerNodes[0].append(new FakeNode({ media: { readyState: 4, paused: true } }));
+  const countdown = root.append(new FakeNode({ uia: 'postplay-background-play-trailer' }));
+  let ended = 0;
+  harness.onRecommendationCountdownEnded = () => { ended += 1; };
+  const adapter = start(Adapter, harness);
+  FakeObserver.instances[0].trigger();
+  harness.scheduler.flush();
+  assert.equal(harness.observations.at(-1)?.evidence.recommendationCountdown, true);
+  countdown.remove();
+  for (let i = 0; i < 2; i++) {
+    FakeObserver.instances[0].trigger();
+    harness.scheduler.flush();
+  }
+  assert.equal(ended, 1);
+  assert.equal(adapter.isRecommendationCountdownActive(harness.context()), false);
+});
+
 test('Given one trusted live type-a-next-episode capture with direct player-root children at alternate finite media values When it plays Then it observes the hardened type-a-next-episode contract once', async () => {
   const Adapter = await loadAdapter();
   const harness = createHarness({
