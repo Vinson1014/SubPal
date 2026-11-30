@@ -211,6 +211,34 @@ test('Type B fetches only while the original player is available in the recommen
   assert.deepEqual(taskBatches, [{ tasks: [{ taskID: 'task-1' }], context: createContext() }]);
 });
 
+test('A confirmed Type B request rechecks the countdown before sending and is not marked as finished when skipped', async () => {
+  let countdownActive = true;
+  const { controller, scheduler, sentMessages } = createController(EndscreenTaskController, {
+    canRequestTasks: (variant) => variant !== 'type-b' || countdownActive
+  });
+  const countdownTypeBObservation = typeBObservation(createContext(), {
+    snapshot: { currentTime: 15, duration: 63, state: 'paused' },
+    evidence: { promotedPreview: true, recommendationCountdown: true }
+  });
+
+  controller.observe(countdownTypeBObservation);
+  scheduler.advance(499);
+  controller.observe(countdownTypeBObservation);
+  countdownActive = false;
+  scheduler.advance(1);
+  await Promise.resolve();
+
+  assert.deepEqual(sentMessages, []);
+
+  countdownActive = true;
+  controller.observe(countdownTypeBObservation);
+  controller.observe(countdownTypeBObservation);
+  scheduler.advance(500);
+  await Promise.resolve();
+
+  assert.equal(sentMessages.length, 1);
+});
+
 test('Given stale type-b markers at terminal media When they are observed Then they never request tasks', async () => {
   const { controller, scheduler, sentMessages } = createController(EndscreenTaskController);
 

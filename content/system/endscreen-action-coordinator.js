@@ -18,12 +18,12 @@ class EndscreenActionCoordinator {
     this.pendingJump = null;
   }
 
-  async handlePanelAction(panel, lifecycle, payload) {
+  async handlePanelAction(panel, lifecycle, payload, options = {}) {
     if (!this.isCurrentLifecycle(lifecycle) || this.getPanel() !== panel) {
       return { status: 'error', error: '任務已失效，請稍後再試。' };
     }
     if (payload?.intent === 'jump-to-timecode') {
-      return this.jumpToTimecode(panel, lifecycle, payload);
+      return this.jumpToTimecode(panel, lifecycle, payload, options);
     }
     const actionData = this.getActionData(payload);
     if (!actionData) return { status: 'error', error: '任務資料無效，請稍後再試。' };
@@ -39,7 +39,7 @@ class EndscreenActionCoordinator {
     return { status: 'error', error: '不支援的任務操作。' };
   }
 
-  async jumpToTimecode(panel, lifecycle, payload) {
+  async jumpToTimecode(panel, lifecycle, payload, options = {}) {
     const expected = payload?.expected;
     const request = {
       controlId: payload?.controlId,
@@ -83,6 +83,7 @@ class EndscreenActionCoordinator {
       variant: 'jump-to-timecode',
       payload: {
         targetTimestamp: expected.targetTimestamp,
+        ...(options.requireRecommendationExit === true ? { requireRecommendationExit: true } : {}),
         ...request
       },
       expected: {

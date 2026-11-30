@@ -162,8 +162,8 @@ function harness(pathname = '/watch/82147770', {
         }) ?? null;
         if (initialize === 'defer') await new Promise((resolve) => { initializeResolvers.push(resolve); });
       }
-      show(tasks, context) {
-        shown.push({ tasks, context });
+      show(tasks, context, options = {}) {
+        shown.push({ tasks, context, options });
         this.tasks = tasks;
         this.currentTaskIndex = 0;
         this.showCalls += 1;
@@ -177,6 +177,7 @@ function harness(pathname = '/watch/82147770', {
       }
       onOptOut(callback) { optOutCallback = callback; }
       onAction(callback) { actionCallback = callback; }
+      setJumpRequiresRecommendationExit(required) { this.jumpRequiresRecommendationExit = required; }
       setActionState(state) {
         this.actionState = state;
         events.push(`panel:state:${state}`);
@@ -274,26 +275,62 @@ test('An unattended Type B card is dismissed at countdown end and a late task re
   await h.taskSystem.start();
   h.showRecommendationTasks();
   assert.equal(h.activePanel.isVisible, true);
+  assert.equal(h.shown.at(-1)?.options?.requireRecommendationExit, true);
   h.endRecommendationCountdown();
   assert.equal(h.activePanel.isVisible, false);
   h.showRecommendationTasks();
   assert.equal(h.activePanel.isVisible, false);
 });
 
+test('Type B acquisition rechecks the recommendation countdown at request time', async () => {
+  const h = harness();
+  await h.taskSystem.start();
+  const context = h.taskSystem.getContext();
+  assert.equal(h.taskSystem.controller.options.canRequestTasks('type-b', context), true);
+  assert.equal(h.taskSystem.controller.options.canRequestTasks('type-a-next-episode', context), true);
+  h.endRecommendationCountdown();
+  assert.equal(h.taskSystem.controller.options.canRequestTasks('type-b', context), false);
+  assert.equal(h.taskSystem.controller.options.canRequestTasks('type-a-next-episode', context), true);
+});
+
+test('Task acquisition fails closed when the watch context drifts before the request is sent', async () => {
+  let currentContext = { videoId: '82147770', sessionId: 'watch-session-a', epoch: 4, state: 'ready' };
+  const h = harness('/watch/82147770', { getCurrentContext: () => currentContext });
+  await h.taskSystem.start();
+  const expected = h.taskSystem.getContext();
+  currentContext = { ...currentContext, sessionId: 'watch-session-b', epoch: 5 };
+
+  assert.equal(h.taskSystem.controller.options.canRequestTasks('type-b', expected), false);
+  assert.equal(h.taskSystem.controller.options.canRequestTasks('type-a-next-episode', expected), false);
+  const result = await h.taskSystem.requestCurrentTasks('zh-TW', undefined, expected);
+
+  assert.deepEqual(result, { tasks: [] });
+  assert.deepEqual(h.requests, []);
+});
+
 for (const status of ['success', 'partial']) {
   test(`A Type B jump already in flight survives countdown exit only if playback is restored (${status})`, async () => {
     let finish;
-    const playback = { perform: () => new Promise(resolve => { finish = resolve; }) };
+    let intent;
+    const playback = { perform: (nextIntent) => new Promise(resolve => { intent = nextIntent; finish = resolve; }) };
     const h = harness('/watch/82147770', { playback });
     await h.taskSystem.start();
     h.showRecommendationTasks();
     const jump = h.requestJump();
+    assert.equal(intent?.payload?.requireRecommendationExit, true);
     h.endRecommendationCountdown();
     assert.equal(h.activePanel.isVisible, true);
     finish({ ok: true, value: { variant: 'jump-to-timecode', status } });
     assert.equal((await jump).status, status);
     assert.equal(h.activePanel.isVisible, status === 'success');
-    if (status === 'success') assert.equal(h.activePanel.tasks[0].taskID, 'candidate');
+    if (status === 'success') {
+      assert.equal(h.activePanel.tasks[0].taskID, 'candidate');
+      assert.equal(h.activePanel.jumpRequiresRecommendationExit, false);
+      const secondJump = h.requestJump();
+      assert.equal('requireRecommendationExit' in intent.payload, false);
+      finish({ ok: true, value: { variant: 'jump-to-timecode', status: 'success' } });
+      assert.equal((await secondJump).status, 'success');
+    }
   });
 }
 

@@ -228,6 +228,13 @@ test('Given the allowlisted playback variants When parsed Then each has exactly 
       controlId: 'control-a',
       requestId: 'request-a',
       issuedAt: 1234
+    }),
+    intent('jump-to-timecode', {
+      targetTimestamp: 27.5,
+      controlId: 'control-a',
+      requestId: 'request-a',
+      issuedAt: 1234,
+      requireRecommendationExit: true
     })
   ];
 
@@ -274,6 +281,8 @@ test('Given malformed, hostile, or non-own playback data When parsed or performe
     { variant: 'switch-track', payload: { trackId: -1 }, expected: expected() },
     { variant: 'switch-track', payload: { trackId: 1.5 }, expected: expected() },
     { variant: 'jump-to-timecode', payload: { targetTimestamp: -1, controlId: 'a', requestId: 'b', issuedAt: 1 }, expected: expected() },
+    { variant: 'jump-to-timecode', payload: { targetTimestamp: 1, controlId: 'a', requestId: 'b', issuedAt: 1, requireRecommendationExit: 'yes' }, expected: expected() },
+    { variant: 'jump-to-timecode', payload: { targetTimestamp: 1, controlId: 'a', requestId: 'b', issuedAt: 1, extra: true }, expected: expected() },
     inherited,
     accessor,
     symbol,

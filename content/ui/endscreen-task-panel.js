@@ -63,6 +63,7 @@ class EndscreenTaskPanel {
     this.currentTasks = null;
     this.currentContext = null;
     this.currentTaskIndex = 0;
+    this.jumpRequiresRecommendationExit = false;
     this.attachAnimationTimer = null;
     this.viewportResizeHandler = null;
     this.configSubscriptionDisposer = null;
@@ -124,16 +125,19 @@ class EndscreenTaskPanel {
    * 顯示面板（冪等：重複呼叫相同任務不會重建 DOM）
    * @param {Array} tasks - 非空任務陣列
    * @param {Object} context - 播放上下文
+   * @param {Object} options - 任務顯示模式
    */
-  show(tasks, context) {
+  show(tasks, context, options = {}) {
     if (!this.isInitialized) return;
     if (!Array.isArray(tasks) || tasks.length === 0) return;
 
     // 冪等更新：若已顯示，更新內容而非重建
     if (this.isVisible && this.container) {
-      this.updateContent(tasks, context);
+      this.updateContent(tasks, context, options);
       return;
     }
+
+    this.jumpRequiresRecommendationExit = options.requireRecommendationExit === true;
 
     this.log('顯示片尾任務面板', { taskCount: tasks.length });
 
@@ -148,6 +152,16 @@ class EndscreenTaskPanel {
     this.renderContent();
     this.attachToDOM();
     this.isVisible = true;
+  }
+
+  /**
+   * 切換時間碼跳轉是否必須先離開推薦倒數；成功展開原片後改回一般跳轉。
+   */
+  setJumpRequiresRecommendationExit(required) {
+    this.jumpRequiresRecommendationExit = required === true;
+    const control = this.container?.querySelector?.('.subpal-endscreen-timecode-jump-btn');
+    if (!control) return;
+    control.setAttribute?.('data-subpal-jump-require-recommendation-exit', String(this.jumpRequiresRecommendationExit));
   }
 
   /**
@@ -168,6 +182,7 @@ class EndscreenTaskPanel {
     this.currentTasks = null;
     this.currentContext = null;
     this.currentTaskIndex = 0;
+    this.jumpRequiresRecommendationExit = false;
     this.actionController.reset();
     this.optOutState = 'idle';
     this.isVisible = false;
@@ -176,10 +191,11 @@ class EndscreenTaskPanel {
   /**
    * 更新面板內容
    */
-  updateContent(tasks, context) {
+  updateContent(tasks, context, options = {}) {
     this.currentTasks = tasks;
     this.currentContext = context || null;
     this.currentTaskIndex = 0;
+    this.jumpRequiresRecommendationExit = options.requireRecommendationExit === true;
     this.actionController.reset();
     this.clearOptOutConfirmation(false);
     this.optOutState = 'idle';
@@ -350,6 +366,9 @@ class EndscreenTaskPanel {
     timecode.setAttribute('data-subpal-jump-session-id', String(this.currentContext?.sessionId || ''));
     timecode.setAttribute('data-subpal-jump-epoch', String(this.currentContext?.epoch ?? ''));
     timecode.setAttribute('data-subpal-jump-target-timestamp', String(task.timestamp));
+    if (this.jumpRequiresRecommendationExit) {
+      timecode.setAttribute('data-subpal-jump-require-recommendation-exit', 'true');
+    }
     Object.assign(timecode.style, {
       width: '100%',
       boxSizing: 'border-box',

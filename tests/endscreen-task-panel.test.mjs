@@ -243,6 +243,25 @@ test('Given an explicit timecode seek control When inspected Then it exposes the
   assert.equal(invalidDispatches, 0, '停用的跳轉控制不得發送 intent');
 });
 
+test('Given a Type B recommendation review When the panel is shown Then the jump control carries the recommendation exit mode', async () => {
+  const Panel = await loadPanel();
+  const { panel, document } = await createHarness(Panel);
+
+  panel.show([createOfficialTask()], createContext(), { requireRecommendationExit: true });
+  const jumpButton = document.getElementById('subpal-endscreen-panel')
+    .querySelector('.subpal-endscreen-timecode-jump-btn');
+  assert.equal(jumpButton.getAttribute('data-subpal-jump-require-recommendation-exit'), 'true');
+
+  panel.setJumpRequiresRecommendationExit(false);
+  assert.equal(jumpButton.getAttribute('data-subpal-jump-require-recommendation-exit'), 'false');
+
+  const { panel: ordinaryPanel, document: ordinaryDocument } = await createHarness(Panel);
+  ordinaryPanel.show([createOfficialTask()], createContext());
+  const ordinaryJumpButton = ordinaryDocument.getElementById('subpal-endscreen-panel')
+    .querySelector('.subpal-endscreen-timecode-jump-btn');
+  assert.equal(ordinaryJumpButton.getAttribute('data-subpal-jump-require-recommendation-exit'), null);
+});
+
 test('Given a panel instance When show is called with a candidate task Then it renders the suggested subtitle', async () => {
   const Panel = await loadPanel();
   const { panel, document } = await createHarness(Panel);

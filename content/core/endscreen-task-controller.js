@@ -1,9 +1,10 @@
 class EndscreenTaskController {
-  constructor({ clock, schedule, sendMessage, onTasks, languageCode, debounceMs = 500 }) {
+  constructor({ clock, schedule, sendMessage, onTasks, languageCode, debounceMs = 500, canRequestTasks }) {
     if (typeof clock !== 'function' || typeof schedule !== 'function' || typeof sendMessage !== 'function' || typeof onTasks !== 'function') {
       throw new TypeError('EndscreenTaskController requires injected dependencies');
     }
-    if (typeof languageCode !== 'string' || languageCode.length === 0 || !Number.isFinite(debounceMs) || debounceMs < 0) {
+    if (typeof languageCode !== 'string' || languageCode.length === 0 || !Number.isFinite(debounceMs) || debounceMs < 0 ||
+      (canRequestTasks !== undefined && typeof canRequestTasks !== 'function')) {
       throw new TypeError('EndscreenTaskController requires valid configuration');
     }
 
@@ -13,6 +14,7 @@ class EndscreenTaskController {
     this.onTasks = onTasks;
     this.languageCode = languageCode;
     this.debounceMs = debounceMs;
+    this.canRequestTasks = canRequestTasks ?? (() => true);
     this.pendingConfirmation = null;
     this.lastFinishedContexts = new Set();
     this.dismissedContexts = new Set();
@@ -115,6 +117,8 @@ class EndscreenTaskController {
   }
 
   requestTasks(context, contextKey, generation, variant) {
+    // Type B 在確認排程到期時可能已離開倒數，送出前同步重驗，避免晚到的查詢。
+    if (!this.canRequestTasks(variant, context)) return Promise.resolve(null);
     this.lastFinishedContexts.add(contextKey);
     const message = Object.assign(Object.create(Object.getPrototypeOf(context)), {
       type: 'GET_CROWDSOURCING_TASKS',
@@ -122,7 +126,7 @@ class EndscreenTaskController {
       languageCode: this.languageCode,
       limit: 5
     });
-    return this.sendMessage(message)
+    return this.sendMessage(message, context)
       .then((response) => {
         if (generation !== this.contextGeneration || !Array.isArray(response?.tasks)) return;
         this.onTasks(response.tasks, context, variant);

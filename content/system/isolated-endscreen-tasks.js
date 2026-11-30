@@ -131,7 +131,13 @@ class IsolatedEndscreenTasks {
         schedule: this.schedule,
         debounceMs: 500,
         languageCode,
-        sendMessage: () => this.requestCurrentTasks(languageCode, lifecycle),
+        canRequestTasks: (variant, context) => {
+          const current = this.getContext();
+          if (!current || current.videoId !== context.videoId || current.sessionId !== context.sessionId ||
+            current.epoch !== context.epoch) return false;
+          return variant !== 'type-b' || adapter?.isRecommendationCountdownActive(context) === true;
+        },
+        sendMessage: (message, expectedContext) => this.requestCurrentTasks(languageCode, lifecycle, expectedContext),
         onTasks: (tasks, context, variant) => {
           if (!this.isCurrentLifecycle(lifecycle) || this.panel !== panel) return;
           if (variant === 'type-b') {
@@ -140,7 +146,7 @@ class IsolatedEndscreenTasks {
           } else {
             this.recommendationReview = null;
           }
-          tasks.length > 0 ? panel.show(tasks, context) : panel.hide();
+          tasks.length > 0 ? panel.show(tasks, context, { requireRecommendationExit: variant === 'type-b' }) : panel.hide();
         }
       });
       this.controller = controller;
@@ -250,8 +256,9 @@ class IsolatedEndscreenTasks {
 
     review.opening = true;
     try {
-      const result = await this.actionCoordinator.handlePanelAction(panel, lifecycle, payload);
+      const result = await this.actionCoordinator.handlePanelAction(panel, lifecycle, payload, { requireRecommendationExit: true });
       review.opened = result?.status === 'success';
+      if (review.opened) panel.setJumpRequiresRecommendationExit?.(false);
       return result;
     } finally {
       review.opening = false;
@@ -462,7 +469,7 @@ class IsolatedEndscreenTasks {
     this.panel?.hide();
   }
 
-  async requestCurrentTasks(languageCode, lifecycle = this.lifecycleGeneration) {
+  async requestCurrentTasks(languageCode, lifecycle = this.lifecycleGeneration, expectedContext = null) {
     this.refreshRoute();
     const videoID = this.routeVideoId;
     const generation = this.routeGeneration;
@@ -470,6 +477,9 @@ class IsolatedEndscreenTasks {
     if (this.configManager.get('crowdsourcing.endscreenTasksEnabled') !== true) return { tasks: [] };
     const requestContext = this.getContext();
     if (!requestContext || requestContext.videoId !== videoID) return { tasks: [] };
+    if (expectedContext && (expectedContext.videoId !== requestContext.videoId ||
+      expectedContext.sessionId !== requestContext.sessionId ||
+      expectedContext.epoch !== requestContext.epoch)) return { tasks: [] };
     const response = await this.sendMessage({ type: 'GET_CROWDSOURCING_TASKS', videoID, languageCode, limit: 5 });
     const currentContext = this.getContext();
     if (!this.isCurrentLifecycle(lifecycle) || generation !== this.routeGeneration || videoID !== this.getVideoId() ||

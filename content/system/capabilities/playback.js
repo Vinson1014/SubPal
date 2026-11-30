@@ -19,7 +19,8 @@ const VARIANTS = Object.freeze({
   'switch-secondary-language': { payloadKeys: new Set(['languageCode', 'excludedTrackIds']), deadlineMs: 10000, contextBound: true },
   'switch-track': { payloadKeys: new Set(['trackId']), deadlineMs: 10000, contextBound: true },
   'jump-to-timecode': {
-    payloadKeys: new Set(['targetTimestamp', 'controlId', 'requestId', 'issuedAt']),
+    payloadKeys: new Set(['targetTimestamp', 'controlId', 'requestId', 'issuedAt', 'requireRecommendationExit']),
+    requiredPayloadKeys: new Set(['targetTimestamp', 'controlId', 'requestId', 'issuedAt']),
     deadlineMs: 3000,
     contextBound: true
   }
@@ -87,7 +88,8 @@ function parseExpected(value) {
 }
 
 function parsePayload(variant, value) {
-  const payload = strictOwnRecord(value, VARIANTS[variant].payloadKeys, VARIANTS[variant].payloadKeys);
+  const definition = VARIANTS[variant];
+  const payload = strictOwnRecord(value, definition.payloadKeys, definition.requiredPayloadKeys ?? definition.payloadKeys);
   if (!payload) return null;
   if (variant === 'switch-language' && !isNonEmptyString(payload.languageCode)) return null;
   if (variant === 'switch-secondary-language') {
@@ -100,7 +102,8 @@ function parsePayload(variant, value) {
   if (variant === 'jump-to-timecode' &&
     (!Number.isFinite(payload.targetTimestamp) || payload.targetTimestamp < 0 ||
       !isNonEmptyString(payload.controlId) || !isNonEmptyString(payload.requestId) ||
-      !Number.isFinite(payload.issuedAt))) return null;
+      !Number.isFinite(payload.issuedAt) ||
+      (Object.hasOwn(payload, 'requireRecommendationExit') && typeof payload.requireRecommendationExit !== 'boolean'))) return null;
   return payload;
 }
 

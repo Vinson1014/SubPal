@@ -126,14 +126,15 @@ function createPageHarness({
     querySelector: () => null,
     contains: () => false
   };
+  const markerVisible = (uia) => showsPreview() && !(playerUi.hiddenRecommendationMarkers || []).includes(uia);
   const previewMarkers = new Map([
     ['[data-uia="background-video-container"]', 'background-video-container'],
     ['[data-uia="promoted-video"]', 'promoted-video'],
     ['[data-uia="postplay-background-play"]', 'postplay-background-play']
   ].map(([selector, uia]) => [selector, {
-    get isConnected() { return showsPreview(); },
+    get isConnected() { return markerVisible(uia); },
     getAttribute: (name) => name === 'data-uia' ? uia : null,
-    getClientRects: () => showsPreview() ? [{}] : [],
+    getClientRects: () => markerVisible(uia) ? [{}] : [],
     contains: () => false
   }]));
   const watchVideo = {
@@ -366,6 +367,9 @@ function createPageHarness({
         const marker = previewMarkers.get(selector);
         return showsPreview() ? [marker] : [];
       }
+      if (selector === '[data-uia="postplay-background-play-trailer"]') {
+        return showsPreview() && playerUi.countdownEnded !== true ? [previewMarkers.get('[data-uia="postplay-background-play"]')] : [];
+      }
       if (selector === '[data-uia="watch-video-player-view-minimized"]') {
         const markers = [];
         if (minimizedElement.isConnected || playerUi.returnStaleMinimized) markers.push(minimizedElement);
@@ -488,6 +492,11 @@ function createPageHarness({
       control.setAttribute('data-subpal-jump-session-id', expected.sessionId);
       control.setAttribute('data-subpal-jump-epoch', expected.epoch);
       control.setAttribute('data-subpal-jump-target-timestamp', expected.targetTimestamp);
+      if (options.requireRecommendationExit === true) {
+        control.setAttribute('data-subpal-jump-require-recommendation-exit', 'true');
+      } else {
+        delete control.attributes['data-subpal-jump-require-recommendation-exit'];
+      }
       document.dispatchClick(options);
       return {
         controlId: control.getAttribute('data-control-id'),
@@ -518,8 +527,8 @@ function jumpMessage(expected, click) {
   return { type: 'JUMP_TO_TIMECODE', intent: 'jump-to-timecode', expected, ...click };
 }
 
-function trustedJump(harness, expected = validExpected) {
-  return harness.sendJump(jumpMessage(expected, harness.clickTimecode({ expected })));
+function trustedJump(harness, expected = validExpected, options = {}) {
+  return harness.sendJump({ ...jumpMessage(expected, harness.clickTimecode({ expected, ...options })), ...options });
 }
 
 function typedRequest(requestId, kind, variant, payload, context) {
@@ -783,6 +792,49 @@ test('Given canonical typed Playback requests When received by the page Then all
     response: { ok: true, value: { status: 'success' } }
   });
   assert.deepEqual(jumpHarness.seekCalls, [12500]);
+
+  const recommendationHarness = createPageHarness({ playerUi: {
+    previewLike: true, recommendationCountdown: true, minimized: true,
+    markerLayout: 'ancestor', expandRecommendation: true, creditsMissing: true
+  } });
+  const recommendationClick = recommendationHarness.clickTimecode({ expected: validExpected, requireRecommendationExit: true });
+  recommendationHarness.sendTyped(typedRequest('typed-recommendation-jump', 'playback', 'jump-to-timecode', {
+    targetTimestamp: validExpected.targetTimestamp,
+    controlId: recommendationClick.controlId,
+    requestId: recommendationClick.requestId,
+    issuedAt: recommendationClick.issuedAt,
+    requireRecommendationExit: true
+  }, typedContext));
+  await settlePageCommand();
+  assert.deepEqual(plain(recommendationHarness.responses.at(-1)), {
+    source: 'subpal-page-script',
+    target: 'subpal-content-script',
+    requestId: 'typed-recommendation-jump',
+    response: { ok: true, value: { status: 'success' } }
+  });
+  assert.deepEqual(recommendationHarness.playbackActions, ['expand-original', 'seek']);
+
+  const partialRecommendationHarness = createPageHarness({ playerUi: {
+    previewLike: true, recommendationCountdown: true, minimized: true,
+    markerLayout: 'ancestor', hiddenRecommendationMarkers: ['promoted-video']
+  } });
+  const partialRecommendationClick = partialRecommendationHarness.clickTimecode({ expected: validExpected, requireRecommendationExit: true });
+  partialRecommendationHarness.sendTyped(typedRequest('typed-recommendation-reject', 'playback', 'jump-to-timecode', {
+    targetTimestamp: validExpected.targetTimestamp,
+    controlId: partialRecommendationClick.controlId,
+    requestId: partialRecommendationClick.requestId,
+    issuedAt: partialRecommendationClick.issuedAt,
+    requireRecommendationExit: true
+  }, typedContext));
+  await settlePageCommand();
+  assert.deepEqual(plain(partialRecommendationHarness.responses.at(-1)), {
+    source: 'subpal-page-script',
+    target: 'subpal-content-script',
+    requestId: 'typed-recommendation-reject',
+    response: { ok: false, error: { kind: 'domain-rejected', code: 'jump-to-timecode-failed', retryable: false } }
+  });
+  assert.deepEqual(partialRecommendationHarness.playbackActions, []);
+  assert.deepEqual(partialRecommendationHarness.seekCalls, []);
 
   const forbiddenHarness = createPageHarness();
   forbiddenHarness.sendTyped(typedRequest('typed-forbidden', 'playback', 'jump-to-timecode', {
@@ -1925,7 +1977,7 @@ test('A countdown jump expands the original player before seeking three seconds 
     previewLike: true, recommendationCountdown: true, minimized: true,
     markerLayout: 'ancestor', expandRecommendation: true, creditsMissing: true
   } });
-  trustedJump(harness);
+  trustedJump(harness, validExpected, { requireRecommendationExit: true });
   await settlePageCommand();
 
   const result = harness.responses.at(-1);
@@ -1939,18 +1991,75 @@ test('If the countdown does not exit, a jump never seeks into the small player',
     previewLike: true, recommendationCountdown: true, minimized: true,
     markerLayout: 'ancestor', creditsMissing: true
   } });
-  trustedJump(harness);
+  trustedJump(harness, validExpected, { requireRecommendationExit: true });
   await settlePageCommand();
 
   assert.equal(harness.responses.at(-1)?.reason, 'recommendation-player-not-restored');
   assert.deepEqual(harness.playbackActions, ['expand-original']);
 });
 
+test('A Type B click cannot be downgraded to a plain jump by omitting the recommendation exit mode', async () => {
+  const harness = createPageHarness({ playerUi: {
+    previewLike: true, recommendationCountdown: true, minimized: true,
+    markerLayout: 'ancestor', expandRecommendation: true, creditsMissing: true
+  } });
+  const click = harness.clickTimecode({ expected: validExpected, requireRecommendationExit: true });
+  harness.sendJump(jumpMessage(validExpected, click));
+  await settlePageCommand();
+
+  assert.equal(harness.responses.at(-1)?.reason, 'click-latch-mismatch');
+  assert.deepEqual(harness.playbackActions, []);
+  assert.deepEqual(harness.seekCalls, []);
+});
+
+test('A plain jump cannot enter Type B behavior when the recommendation countdown appears after the click', async () => {
+  const playerUi = { minimized: true };
+  const harness = createPageHarness({ playerUi });
+  const click = harness.clickTimecode({ expected: validExpected });
+  Object.assign(playerUi, {
+    previewLike: true, recommendationCountdown: true,
+    markerLayout: 'ancestor', expandRecommendation: true
+  });
+  harness.sendJump(jumpMessage(validExpected, click));
+  await settlePageCommand();
+
+  assert.equal(harness.responses.at(-1)?.reason, 'recommendation-countdown-active');
+  assert.deepEqual(harness.playbackActions, []);
+  assert.deepEqual(harness.seekCalls, []);
+});
+
+test('A plain click cannot be upgraded to a Type B jump by adding the recommendation exit mode', async () => {
+  const harness = createPageHarness({ playerUi: {
+    previewLike: true, recommendationCountdown: true, minimized: true,
+    markerLayout: 'ancestor', expandRecommendation: true, creditsMissing: true
+  } });
+  const click = harness.clickTimecode({ expected: validExpected });
+  harness.sendJump({ ...jumpMessage(validExpected, click), requireRecommendationExit: true });
+  await settlePageCommand();
+
+  assert.equal(harness.responses.at(-1)?.reason, 'click-latch-mismatch');
+  assert.deepEqual(harness.playbackActions, []);
+  assert.deepEqual(harness.seekCalls, []);
+});
+
+test('A Type B jump fails closed when the recommendation shell starts unmounting before the page command', async () => {
+  const harness = createPageHarness({ playerUi: {
+    previewLike: true, recommendationCountdown: true, minimized: true,
+    markerLayout: 'ancestor', hiddenRecommendationMarkers: ['promoted-video']
+  } });
+  trustedJump(harness, validExpected, { requireRecommendationExit: true });
+  await settlePageCommand();
+
+  assert.equal(harness.responses.at(-1)?.reason, 'recommendation-player-not-restored');
+  assert.deepEqual(harness.playbackActions, []);
+  assert.deepEqual(harness.seekCalls, []);
+});
+
 test('A late click cannot expand or seek the original once recommendation countdown controls are gone', async () => {
   const harness = createPageHarness({ playerUi: {
     previewLike: true, recommendationCountdown: true, countdownEnded: true, minimized: true, markerLayout: 'ancestor', creditsMissing: true
   } });
-  trustedJump(harness);
+  trustedJump(harness, validExpected, { requireRecommendationExit: true });
   await settlePageCommand();
 
   assert.equal(harness.responses.at(-1)?.reason, 'recommendation-countdown-ended');

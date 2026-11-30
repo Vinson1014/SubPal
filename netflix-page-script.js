@@ -1668,7 +1668,14 @@
     const requestId = createPageRequestId();
     const issuedAt = Date.now();
     purgeJumpClickLatches(issuedAt);
-    jumpClickLatches.set(requestId, { requestId, control, controlId, issuedAt, expected });
+    jumpClickLatches.set(requestId, {
+      requestId,
+      control,
+      controlId,
+      issuedAt,
+      expected,
+      requireRecommendationExit: control.getAttribute?.('data-subpal-jump-require-recommendation-exit') === 'true'
+    });
     control.setAttribute('data-subpal-jump-request-id', requestId);
     control.setAttribute('data-subpal-jump-issued-at', String(issuedAt));
   }
@@ -1707,6 +1714,10 @@
       latch.expected.epoch === request.expected.epoch &&
       latch.expected.targetTimestamp === request.expected.targetTimestamp;
     if (latch.controlId !== request.controlId || latch.issuedAt !== request.issuedAt || !expectedMatches) {
+      return createJumpFailure('click-latch-mismatch', '請由字幕時間點按鈕重新操作。', request);
+    }
+    // 跳轉模式屬於這次點擊的任務控制項，命令不得升級或降級；實際倒數狀態仍由 handleJumpToTimecode 重驗。
+    if (latch.requireRecommendationExit !== (request.requireRecommendationExit === true)) {
       return createJumpFailure('click-latch-mismatch', '請由字幕時間點按鈕重新操作。', request);
     }
     return null;
@@ -2056,14 +2067,27 @@
     }
 
     const typeANextEpisodeCapture = captureTypeANextEpisodePlayer(expected);
-    const recommendation = typeANextEpisodeCapture ? null : captureRecommendationCountdownPlayer(expected);
-    if (recommendation) {
-      if (!recommendation.canExpand) {
+    // Type B 審查跳轉必須先展開原片；命令送達時若已無法確認倒數狀態則 fail closed。
+    const requireRecommendationExit = request.requireRecommendationExit === true;
+    const recommendation = captureRecommendationCountdownPlayer(expected);
+    // 一般點擊之後才進入推薦倒數時不得改走 Type B 行為，也不介入推薦播放。
+    if (!requireRecommendationExit && !typeANextEpisodeCapture && recommendation) {
+      return createJumpFailure('recommendation-countdown-active', '目前為推薦倒數畫面，請由字幕任務卡片操作。', request);
+    }
+    const activeRecommendation = requireRecommendationExit ? recommendation : null;
+    if (requireRecommendationExit && !activeRecommendation) {
+      const countdownVisible = queryWithin(document, '[data-uia="postplay-background-play-trailer"]').some(isConnectedAndVisible);
+      return countdownVisible
+        ? createJumpFailure('recommendation-player-not-restored', '無法確認原片播放器狀態，未執行跳轉。', request)
+        : createJumpFailure('recommendation-countdown-ended', '推薦倒數已結束，字幕任務已收起。', request);
+    }
+    if (activeRecommendation) {
+      if (!activeRecommendation.canExpand) {
         return createJumpFailure('recommendation-countdown-ended', '推薦倒數已結束，字幕任務已收起。', request);
       }
       // 推薦倒數時先展開原片；只 seek 小播放器不會退出 Netflix 的倒數。
       try {
-        recommendation.player.click();
+        activeRecommendation.player.click();
       } catch {
         return createJumpFailure('recommendation-player-not-restored', '無法退出推薦畫面。', request);
       }
@@ -2081,7 +2105,7 @@
     if (beforeSeekError) return beforeSeekError;
 
     const targetMilliseconds = Math.min(
-      Math.max(expected.targetTimestamp * 1000 - (recommendation ? 3000 : 0), 0),
+      Math.max(expected.targetTimestamp * 1000 - (activeRecommendation ? 3000 : 0), 0),
       beforeSeekSnapshot.duration
     );
     if (!Number.isFinite(targetMilliseconds)) {
@@ -2106,7 +2130,7 @@
       const postPlayer = postApi?.videoPlayer?.getVideoPlayerBySessionId?.(expected.sessionId) || null;
       const postTime = typeof postPlayer?.getCurrentTime === 'function' ? postPlayer.getCurrentTime() : afterSeekSnapshot.currentTime;
       if (Number.isFinite(postTime) && Math.abs(postTime - targetMilliseconds) <= 1000) {
-        const recommendationRestore = recommendation ? await waitForRecommendationPlayer(expected, request) : null;
+        const recommendationRestore = activeRecommendation ? await waitForRecommendationPlayer(expected, request) : null;
         const playerUiRestore = recommendationRestore?.error
           ? { success: false, status: 'failed', reason: recommendationRestore.error.reason, activated: true }
           : recommendationRestore ?? await restorePlayerUiAfterVerifiedJump(expected, request, typeANextEpisodeCapture);
@@ -2168,8 +2192,9 @@
     'switch-language': new Set(['languageCode']),
     'switch-secondary-language': new Set(['languageCode', 'excludedTrackIds']),
     'switch-track': new Set(['trackId']),
-    'jump-to-timecode': new Set(['targetTimestamp', 'controlId', 'requestId', 'issuedAt'])
+    'jump-to-timecode': new Set(['targetTimestamp', 'controlId', 'requestId', 'issuedAt', 'requireRecommendationExit'])
   });
+  const PRIVATE_JUMP_REQUIRED_KEYS = new Set(['targetTimestamp', 'controlId', 'requestId', 'issuedAt']);
   const PRIVATE_TTML_VARIANTS = Object.freeze({
     'raw-pool': new Set(),
     'diagnostic-summary': new Set()
@@ -2311,7 +2336,8 @@
   }
 
   function parsePrivatePlaybackPayload(variant, value) {
-    const payload = strictPrivateRecord(value, PRIVATE_PLAYBACK_VARIANTS[variant], PRIVATE_PLAYBACK_VARIANTS[variant]);
+    const requiredKeys = variant === 'jump-to-timecode' ? PRIVATE_JUMP_REQUIRED_KEYS : PRIVATE_PLAYBACK_VARIANTS[variant];
+    const payload = strictPrivateRecord(value, PRIVATE_PLAYBACK_VARIANTS[variant], requiredKeys);
     if (!payload) return null;
     if (variant === 'switch-language' && (typeof payload.languageCode !== 'string' || !payload.languageCode)) return null;
     if (variant === 'switch-secondary-language' && (typeof payload.languageCode !== 'string' || !payload.languageCode ||
@@ -2321,7 +2347,8 @@
       Number.isInteger(payload.trackId) && payload.trackId >= 0)) return null;
     if (variant === 'jump-to-timecode' && (!Number.isFinite(payload.targetTimestamp) || payload.targetTimestamp < 0 ||
       typeof payload.controlId !== 'string' || !payload.controlId || typeof payload.requestId !== 'string' ||
-      !payload.requestId || !Number.isFinite(payload.issuedAt))) return null;
+      !payload.requestId || !Number.isFinite(payload.issuedAt) ||
+      (Object.hasOwn(payload, 'requireRecommendationExit') && typeof payload.requireRecommendationExit !== 'boolean'))) return null;
     return payload;
   }
 
