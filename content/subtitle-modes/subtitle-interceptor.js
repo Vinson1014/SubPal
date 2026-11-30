@@ -1299,10 +1299,11 @@ class SubtitleInterceptor {
 
   isLanguageSlotReady(languageCode, role) {
     this.ensureActiveSubtitleSlotsCurrent();
+    if (role === 'primary') return this.isPrimarySubtitleSlotReady(languageCode);
     if (role === 'secondary' && this.isSecondarySuppressed()) return false;
 
-    const subtitles = role === 'primary' ? this.primarySubtitles : this.secondarySubtitles;
-    const meta = role === 'primary' ? this.primarySubtitleMeta : this.secondarySubtitleMeta;
+    const subtitles = this.secondarySubtitles;
+    const meta = this.secondarySubtitleMeta;
     if (!Array.isArray(subtitles) || subtitles.length === 0 || !meta) {
       return false;
     }
@@ -1319,6 +1320,18 @@ class SubtitleInterceptor {
       return this.matchesSelectedSecondaryTrack(parsedLanguage, meta);
     }
     return this.matchesLanguageForAcquisition(parsedLanguage, languageCode);
+  }
+
+  isPrimarySubtitleSlotReady(languageCode = this.primaryLanguage, context = this.getCurrentPlaybackContext()) {
+    const meta = this.primarySubtitleMeta;
+    if (!this.primarySubtitles.length || !this.isSubtitleSlotMetaCurrent(meta, context)) return false;
+
+    // 原生 DOM 驗證只對當時的播放情境與主要目標語言有效；請求時的 session 可能屬於預載。
+    const allowGenericFallback = meta.gate?.reason === 'accepted-native-dom-match' &&
+      context.state === 'ready' && meta.gate.contextSessionId === (context.sessionId || null) &&
+      this.matchesLanguageForAcquisition(meta.targetLanguage, languageCode);
+    const parsedLanguage = this.parseCacheKey(meta.cacheKey || '')?.language;
+    return this.matchesLanguageForAcquisition(parsedLanguage, languageCode, { allowGenericFallback });
   }
 
   matchesSelectedSecondaryTrack(languageCode, evidence) {
@@ -2776,9 +2789,9 @@ class SubtitleInterceptor {
     const context = this.getCurrentPlaybackContext();
     const nativeSubtitle = this.getNativeSubtitleVisibilitySnapshot();
     const playbackContextReady = context.state === 'ready' && !!context.videoId && context.videoId !== 'unknown';
-    const primaryMetaCurrent = this.primarySubtitleMeta ? this.isSubtitleSlotMetaCurrent(this.primarySubtitleMeta) : false;
+    const primaryMetaCurrent = this.isSubtitleSlotMetaCurrent(this.primarySubtitleMeta, context);
     const secondaryMetaCurrent = this.secondarySubtitleMeta ? this.isSubtitleSlotMetaCurrent(this.secondarySubtitleMeta) : false;
-    const primaryReady = this.primarySubtitles.length > 0 && primaryMetaCurrent;
+    const primaryReady = this.isPrimarySubtitleSlotReady(this.primaryLanguage, context);
     const secondaryReady = !this.isSecondarySuppressed() && this.secondarySubtitles.length > 0 && secondaryMetaCurrent &&
       this.matchesSelectedSecondaryTrack(this.parseCacheKey(this.secondarySubtitleMeta?.cacheKey || '')?.language, this.secondarySubtitleMeta);
     // 使用 sticky flag：一旦 SubPal 成功顯示過字幕就保持 true，避免 cue 間隙時原生字幕閃爍
@@ -3263,12 +3276,11 @@ class SubtitleInterceptor {
     return meta;
   }
 
-  isSubtitleSlotMetaCurrent(meta) {
+  isSubtitleSlotMetaCurrent(meta, context = this.getCurrentPlaybackContext()) {
     if (!meta) {
       return false;
     }
 
-    const context = this.getCurrentPlaybackContext();
     if (!context.videoId || context.videoId === 'unknown') {
       return false;
     }
@@ -3828,20 +3840,9 @@ class SubtitleInterceptor {
           rawMetadata: matchResult.rawMetadata
         });
 
-        // 4. 檢查 recovery 是否成功（直接檢查 slot，避免 isLanguageSlotReady 觸發 clear）
+        // 4. 確認此次比對已實際提升為就緒的主要 slot。
         const primaryMeta = this.primarySubtitleMeta;
-        const primaryMetaLanguage = this.parseCacheKey(primaryMeta?.cacheKey || '')?.language;
-        const recoveryLanguageMatches = this.matchesLanguageForAcquisition(
-          primaryMetaLanguage || matchResult.language,
-          this.primaryLanguage,
-          { allowGenericFallback: enrichedRequestInfo.attributionReason === 'native-dom-match' }
-        );
-        const recoveryApplied = Array.isArray(this.primarySubtitles) &&
-          this.primarySubtitles.length > 0 &&
-          !!primaryMeta &&
-          primaryMeta.cacheKey === matchResult.cacheKey &&
-          this.isSubtitleSlotMetaCurrent(primaryMeta) &&
-          recoveryLanguageMatches;
+        const recoveryApplied = primaryMeta?.cacheKey === matchResult.cacheKey && this.isPrimarySubtitleSlotReady();
 
         if (recoveryApplied) {
           this.primaryDiscovery.state = 'matched';
@@ -3878,7 +3879,6 @@ class SubtitleInterceptor {
             activeCacheKey: this.primarySubtitleMeta?.cacheKey || null,
             cacheKeyMatches: this.primarySubtitleMeta?.cacheKey === matchResult.cacheKey,
             metaCurrent: this.primarySubtitleMeta ? this.isSubtitleSlotMetaCurrent(this.primarySubtitleMeta) : false,
-            languageMatches: recoveryLanguageMatches,
             gateResult: this.evaluateSubtitleGate(matchResult.cacheKey, enrichedRequestInfo)
           });
 
@@ -4000,18 +4000,7 @@ class SubtitleInterceptor {
 
         // 檢查 recovery 是否成功
         const primaryMeta = this.primarySubtitleMeta;
-        const primaryMetaLanguage = this.parseCacheKey(primaryMeta?.cacheKey || '')?.language;
-        const recoveryLanguageMatches = this.matchesLanguageForAcquisition(
-          primaryMetaLanguage || matchResult.language,
-          this.primaryLanguage,
-          { allowGenericFallback: true }
-        );
-        const recoveryApplied = Array.isArray(this.primarySubtitles) &&
-          this.primarySubtitles.length > 0 &&
-          !!primaryMeta &&
-          primaryMeta.cacheKey === matchResult.cacheKey &&
-          this.isSubtitleSlotMetaCurrent(primaryMeta) &&
-          recoveryLanguageMatches;
+        const recoveryApplied = primaryMeta?.cacheKey === matchResult.cacheKey && this.isPrimarySubtitleSlotReady();
 
         if (recoveryApplied) {
           this.primaryDiscovery.state = 'matched';
@@ -4053,7 +4042,6 @@ class SubtitleInterceptor {
             activeCacheKey: this.primarySubtitleMeta?.cacheKey || null,
             cacheKeyMatches: this.primarySubtitleMeta?.cacheKey === matchResult.cacheKey,
             metaCurrent: this.primarySubtitleMeta ? this.isSubtitleSlotMetaCurrent(this.primarySubtitleMeta) : false,
-            languageMatches: recoveryLanguageMatches,
             gateResult: this.evaluateSubtitleGate(matchResult.cacheKey, enrichedRequestInfo)
           });
 
@@ -4812,6 +4800,7 @@ class SubtitleInterceptor {
         requestInfo: metadata.requestInfo,
         rawMetadata: metadata.rawMetadata
       });
+      this.primarySubtitleMeta.targetLanguage = this.primaryLanguage;
       this.reevaluateSecondarySuppression();
       this.lastSubtitleMissingReasons.primary = null;
       this.dispatchSubtitleReadinessChanged('primary-slot-updated', {

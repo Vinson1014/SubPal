@@ -1372,6 +1372,53 @@ test('auto secondary intercepted after primary defer publishes ready instead of 
   interceptor.stop();
 });
 
+test('a DOM-verified generic primary lets auto secondary render from the warm pool without switching tracks', async () => {
+  const harness = await createTTMLHarness({ prepareSecondary: false });
+  const interceptor = harness.interceptor();
+  const requestInfo = createRequestInfo('episode-A', 'zh-Hant');
+  const primaryText = '原生畫面上比對成功的字幕';
+  const secondaryText = 'English subtitles already in the pool';
+  harness.changeContext({ currentTrack: requestInfo.currentTrackAtRequest });
+  harness.setPlaybackResult('current-language', { ok: true, value: {
+    variant: 'current-language', language: requestInfo.currentTrackAtRequest
+  } });
+  harness.setPlaybackResult('original-language', { ok: true, value: { variant: 'original-language', originalLanguage: {
+    status: 'resolved', reason: 'native-audio-language', baseLanguage: 'en', languages: ['en']
+  } } });
+  interceptor.applyConfiguredSecondaryLanguage('auto');
+  const primaryKey = harness.capture({ videoId: 'episode-A', language: 'zh', text: primaryText });
+  const englishKey = harness.capture({ videoId: 'episode-A', language: 'en', text: secondaryText, trackId: 'en-track' });
+
+  const beforeMatch = await interceptor.ensureSecondaryLanguageAvailableOnce('before-native-dom-match');
+  assert.equal(beforeMatch.reason, 'deferred-primary-not-ready');
+  assert.equal(harness.readiness().primary.ready, false);
+  assert.equal(harness.readiness().secondary.ready, false);
+
+  interceptor.handleDomMatchResult({ matched: true, result: {
+    cacheKey: primaryKey, language: 'zh', rawContent: primaryText, requestInfo,
+    score: 1, domText: primaryText, cueText: primaryText
+  } });
+  assert.equal(harness.readiness().primary.ready, true);
+  const afterMatch = await interceptor.ensureSecondaryLanguageAvailableOnce('after-native-dom-match');
+  assert.equal(afterMatch.success, true, afterMatch.reason);
+  assert.equal(afterMatch.source, 'cache');
+  assert.equal(harness.readiness().secondary.cacheKey, englishKey);
+  assert.deepEqual(harness.render(), { primaryText, secondaryText, secondaryLanguage: 'en' });
+  assert.equal(harness.playbackCalls().some(call => call.variant.startsWith('switch-')), false);
+  assert.deepEqual(await harness.readPageRawCacheKeys(), [primaryKey, englishKey]);
+
+  assert.equal(interceptor.isLanguageSlotReady('zh-Hans', 'primary'), false);
+  harness.setContextState('transitioning');
+  assert.equal(harness.readiness().primary.ready, false);
+  harness.setContextState('ready');
+  harness.changeContext({ sessionId: 'watch-other-session' });
+  assert.equal(harness.readiness().primary.ready, false);
+  harness.changeContext({ sessionId: requestInfo.sessionIdAtRequest, epoch: 2 });
+  assert.equal(harness.readiness().primary.ready, false);
+  harness.changeContext({ videoId: 'episode-B', epoch: 1 });
+  assert.equal(harness.readiness().primary.ready, false);
+});
+
 test('late selected-track reads cannot cross an auto/manual/auto generation or overwrite the newer selected identity', async () => {
   const harness = await createTTMLHarness({ prepareSecondary: false });
   const interceptor = harness.interceptor();
