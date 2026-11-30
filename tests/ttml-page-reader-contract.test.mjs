@@ -77,7 +77,7 @@ async function createSyntheticModule(context, identifier, exports) {
   return module;
 }
 
-async function loadMatcher(readRawPool) {
+async function loadMatcher(getCurrentContext = () => ({ videoId: 'video-1', epoch: 1, state: 'ready' })) {
   const source = await readFile(new URL('../content/subtitle-modes/dom-overlap-matcher.js', import.meta.url), 'utf8');
   const context = vm.createContext({ Date, Promise, console: { log() {} } });
   const matcher = new vm.SourceTextModule(source, { context, identifier: 'content/subtitle-modes/dom-overlap-matcher.js' });
@@ -86,10 +86,11 @@ async function loadMatcher(readRawPool) {
       getCurrentTimestamp: () => 0, getVideoId: () => 'video-1'
     })],
     ['../utils/subtitle-parser.js', await createSyntheticModule(context, 'subtitle-parser.js', {
-      parseSubtitle: () => ({ subtitles: [{ startTime: 0, endTime: 1, text: 'fixture' }] })
+      parseSubtitle: (raw) => ({ subtitles: raw.startsWith('[') ?
+        JSON.parse(raw) : [{ startTime: 0, endTime: 1, text: 'fixture' }] })
     })],
     ['../core/playback-context-manager.js', await createSyntheticModule(context, 'playback-context-manager.js', {
-      playbackContextManager: { getCurrentContext: () => ({ videoId: 'video-1', epoch: 1 }) }
+      playbackContextManager: { getCurrentContext }
     })]
   ]);
   await matcher.link((specifier) => {
@@ -98,7 +99,7 @@ async function loadMatcher(readRawPool) {
     return dependency;
   });
   await matcher.evaluate();
-  return { DOMOverlapMatcher: matcher.namespace.DOMOverlapMatcher, readRawPool };
+  return { DOMOverlapMatcher: matcher.namespace.DOMOverlapMatcher };
 }
 
 function rawEntry(rawContent = '<tt><body><p>complete body</p></body></tt>') {
@@ -317,7 +318,7 @@ test('Given DOM overlap matching needs TTML candidates When a readRawPool depend
       }
     }
   };
-  const { DOMOverlapMatcher } = await loadMatcher(async () => { reads += 1; return rawPool; });
+  const { DOMOverlapMatcher } = await loadMatcher();
   const matcher = new DOMOverlapMatcher({ readRawPool: async () => { reads += 1; return rawPool; } });
 
   const candidates = await matcher.fetchCandidates('zh');
@@ -328,4 +329,96 @@ test('Given DOM overlap matching needs TTML candidates When a readRawPool depend
   const failing = new DOMOverlapMatcher({ readRawPool: async () => { throw new Error('reader unavailable'); } });
   assert.equal((await failing.fetchCandidates('zh-Hant')).length, 0);
   assert.equal(failing.debugEvents.at(-1).type, 'CANDIDATE_FETCH_ERROR');
+});
+
+test('a previous-episode TTML cannot earn attribution from one shared cue, but a preload can be confirmed by a second cue', async t => {
+  const context = { videoId: 'episode-B', sessionId: 'watch-B', epoch: 2, state: 'ready' };
+  const commonText = '我們走吧';
+  const newText = '火車快要進站了';
+  const oldText = '今天一起上山';
+  const requestInfo = { sessionIdAtRequest: 'watch-A', derivedSubtitleVideo: { videoId: 'episode-A' } };
+
+  function previousRequestEntry(secondText) {
+    return {
+      ...rawEntry(JSON.stringify([
+        { startTime: 1, endTime: 3, text: commonText },
+        { startTime: 5, endTime: 7, text: secondText }
+      ])),
+      requestInfo
+    };
+  }
+
+  for (const hasPreload of [false, true]) {
+    await t.test(hasPreload ? 'confirms the B preload only' : 'does not promote the real A pack', async () => {
+      const oldKey = 'zh-Hant_episode-A_original';
+      const preloadKey = 'zh-Hant_episode-A_preload';
+      const entries = { [oldKey]: previousRequestEntry(oldText) };
+      if (hasPreload) entries[preloadKey] = previousRequestEntry(newText);
+      const { DOMOverlapMatcher } = await loadMatcher(() => ({ ...context }));
+      const matcher = new DOMOverlapMatcher({ readRawPool: async () => ({ ok: true, value: { entries } }) });
+      const sample = (text, timestamp) => matcher.runMatchOnce('zh-Hant', {
+        domSample: { text, normalizedText: text, timestamp, videoId: context.videoId, epoch: context.epoch }
+      });
+
+      assert.equal((await sample(commonText, 1.5)).matched, false);
+      assert.equal((await sample(commonText, 2.5)).matched, false, '同一句重繪不可當作第二句');
+      const result = await sample(newText, 6);
+      assert.equal(result.matched, hasPreload);
+      if (hasPreload) {
+        assert.equal(result.result.cacheKey, preloadKey);
+        assert.deepEqual(result.result.requestInfo, requestInfo, '保留請求時的 A 集資訊');
+      }
+    });
+  }
+});
+
+test('DOM confirmation cannot combine samples across a playback epoch or silently pick a tied current-episode candidate', async () => {
+  let epoch = 2;
+  const context = () => ({ videoId: 'episode-B', sessionId: 'watch-B', epoch, state: 'ready' });
+  const first = '我們一起搭火車';
+  const second = '天氣預報說今天有雨';
+  const third = '記得把雨傘帶上';
+  const entry = thirdText => ({
+    ...rawEntry(JSON.stringify([
+      { startTime: 1, endTime: 3, text: first },
+      { startTime: 5, endTime: 7, text: second },
+      { startTime: 9, endTime: 11, text: thirdText }
+    ])),
+    requestInfo: { sessionIdAtRequest: 'watch-B', derivedSubtitleVideo: { videoId: 'episode-B' } }
+  });
+  const wantedKey = 'zh-Hant_episode-B_full';
+  const response = { ok: true, value: { entries: {
+    [wantedKey]: entry(third),
+    'zh-Hant_episode-B_other': entry('大家在車站集合')
+  } } };
+  const { DOMOverlapMatcher } = await loadMatcher(context);
+  const matcher = new DOMOverlapMatcher({ readRawPool: async () => response });
+  const sample = (text, timestamp) => matcher.runMatchOnce('zh-Hant', {
+    domSample: { text, normalizedText: text, timestamp, videoId: 'episode-B', epoch }
+  });
+
+  assert.equal((await sample(first, 2)).matched, false);
+  assert.equal((await sample(second, 6)).matched, false, '兩份資料都吻合時仍不提升');
+  epoch++;
+  assert.equal((await sample(second, 6)).matched, false);
+  assert.equal((await sample(third, 10)).result.cacheKey, wantedKey);
+});
+
+test('an overlapping TTML cue cannot make the same native line confirm a previous-episode pack twice', async () => {
+  const context = { videoId: 'episode-B', sessionId: 'watch-B', epoch: 2, state: 'ready' };
+  const text = '我們一起出發吧';
+  const response = { ok: true, value: { entries: {
+    'zh-Hant_episode-A_original': rawEntry(JSON.stringify([
+      { startTime: 0, endTime: 3, text },
+      { startTime: 2.5, endTime: 3.5, text: '陌生人正在散步' }
+    ]))
+  } } };
+  const { DOMOverlapMatcher } = await loadMatcher(() => ({ ...context }));
+  const matcher = new DOMOverlapMatcher({ readRawPool: async () => response });
+  const sample = (text, timestamp) => matcher.runMatchOnce('zh-Hant', {
+    domSample: { text, normalizedText: text, timestamp, videoId: context.videoId, epoch: context.epoch }
+  });
+
+  assert.equal((await sample(text, 1)).matched, false);
+  assert.equal((await sample(`${text}！`, 2.7)).matched, false);
 });

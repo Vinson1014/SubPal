@@ -50,7 +50,8 @@ async function createSyntheticModule(context, identifier, exports) {
 }
 
 async function createTTMLHarness({
-  prepareSecondary = true, domSample = null, domMatchResult = null, realContextPoll = false, runtimeImportGate = null
+  prepareSecondary = true, domSample = null, domMatchResult = null, realContextPoll = false,
+  realDomMatcher = false, runtimeImportGate = null
 } = {}) {
   let context = createPlaybackContext('episode-A', 1);
   let currentTimestamp = 1;
@@ -134,6 +135,7 @@ async function createTTMLHarness({
     console: { log() {}, warn() {}, error(message) { errors.push(message); } },
     window,
     document: {
+      body: {},
       getElementById() { return null; },
       querySelector(selector) {
         if (selector === 'video') return { paused: videoPaused };
@@ -145,12 +147,17 @@ async function createTTMLHarness({
     clearTimeout,
     setInterval(callback, delay) { intervals.push({ callback, delay }); return intervals.length; },
     clearInterval() {},
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
     AbortController
   });
   const parser = await createSyntheticModule(sandbox, 'subtitle-parser.js', {
     parseSubtitle(rawContent) {
       return {
-        subtitles: [{ startTime: 0, endTime: 60, text: rawContent }],
+        subtitles: realDomMatcher && rawContent.startsWith('[') ?
+          JSON.parse(rawContent) : [{ startTime: 0, endTime: 60, text: rawContent }],
         regionConfigs: {}
       };
     },
@@ -289,6 +296,13 @@ async function createTTMLHarness({
     ['./dom-overlap-matcher.js', overlapMatcher],
     ['../system/capabilities/ttml-acquisition-ingress.js', ingress]
   ]);
+  if (realDomMatcher) {
+    const source = await readFile(new URL('../content/subtitle-modes/dom-overlap-matcher.js', import.meta.url), 'utf8');
+    const matcherModule = new vm.SourceTextModule(source, { context: sandbox });
+    await matcherModule.link(specifier => dependencies.get(specifier));
+    await matcherModule.evaluate();
+    dependencies.set('./dom-overlap-matcher.js', matcherModule);
+  }
   const module = new vm.SourceTextModule(interceptorSource, {
     context: sandbox,
     identifier: 'content/subtitle-modes/subtitle-interceptor.js',
@@ -421,7 +435,7 @@ async function createTTMLHarness({
     advanceClock(milliseconds) { clockOffset += milliseconds; },
     setVideoPaused(value) { videoPaused = value; },
     setNativeSubtitleText(text, remount = false) {
-      if (remount || !nativeSubtitleNode) nativeSubtitleNode = { textContent: text };
+      if (remount || !nativeSubtitleNode) nativeSubtitleNode = { textContent: text, querySelectorAll: () => [] };
       else nativeSubtitleNode.textContent = text;
     },
     createInterceptor() { return new module.namespace.SubtitleInterceptor(); },
@@ -1503,6 +1517,64 @@ test('a DOM-verified generic primary lets auto secondary render from the warm po
   assert.equal(harness.readiness().primary.ready, false);
 });
 
+test('primary discovery renders a preloaded generic track only after confirming it belongs to the new episode', async t => {
+  const harness = await createTTMLHarness({ realDomMatcher: true });
+  t.after(() => harness.stop());
+  const interceptor = harness.interceptor();
+  interceptor.applyDualSubtitleEnabled(false);
+  const commonText = '我們走吧';
+  const newText = '火車快要進站了';
+  function captureFromA(trackId, secondText) {
+    return harness.capture({ videoId: 'episode-A', language: 'zh', trackId, text: JSON.stringify([
+      { startTime: 0, endTime: 2, text: commonText },
+      { startTime: 4, endTime: 6, text: secondText }
+    ]) });
+  }
+  captureFromA('old-track', '今天一起上山');
+  const preloadKey = captureFromA('zh-track', newText);
+  harness.switchPlayback('episode-B');
+  harness.changeContext({ currentTrack: { code: 'zh-Hant', trackId: 'zh-track' } });
+
+  harness.setNativeSubtitleText(commonText);
+  interceptor.startPrimaryDiscovery();
+  await harness.settleRuntime();
+  assert.equal(harness.readiness().primary.ready, false);
+  assert.equal(harness.render().primaryText, '');
+
+  harness.setTimestamp(5);
+  harness.setNativeSubtitleText(newText);
+  await interceptor.tryPrimaryDiscoveryMatch();
+  assert.equal(harness.readiness().primary.ready, true);
+  assert.equal(harness.readiness().primary.cacheKey, preloadKey);
+  assert.equal(harness.render().primaryText, newText);
+  assert.equal(harness.playbackCalls().some(call => call.variant.startsWith('switch-')), false);
+});
+
+test('primary discovery discards a match that settles during a transition and keeps sampling', async t => {
+  const harness = await createTTMLHarness({ domMatchResult: { matched: false, failureReason: 'no-match' } });
+  t.after(() => harness.stop());
+  const interceptor = harness.interceptor();
+  interceptor.isActive = true;
+  interceptor.startPrimaryDiscovery();
+  await harness.settleRuntime();
+  clearTimeout(interceptor.primaryDiscoveryTimer);
+  interceptor.primaryDiscoveryTimer = null;
+  const previousKey = 'zh_episode-A_fixture';
+  let finish;
+  interceptor.domOverlapMatcher.runMatchOnce = () => new Promise(resolve => { finish = resolve; });
+  const attempt = interceptor.tryPrimaryDiscoveryMatch();
+  harness.setContextState('transitioning');
+  finish({ matched: true, result: {
+    cacheKey: previousKey, language: 'zh', rawContent: '先前的字幕',
+    requestInfo: createRequestInfo('episode-A', 'zh-Hant'), score: 1
+  } });
+  await attempt;
+
+  assert.equal(harness.readiness().primary.ready, false);
+  assert.equal(interceptor.getStatus().primaryDiscovery.state, 'collecting');
+  assert.ok(interceptor.primaryDiscoveryTimer, '轉場仍需安排下一輪取樣');
+});
+
 test('late selected-track reads cannot cross an auto/manual/auto generation or overwrite the newer selected identity', async () => {
   const harness = await createTTMLHarness({ prepareSecondary: false });
   const interceptor = harness.interceptor();
@@ -1716,6 +1788,38 @@ test('secondary DOM recovery uses the warm raw pool through a cue gap before the
         alreadyOnSecondary ? [] : ['en-track', 'zh-track']);
     });
   }
+});
+
+test('secondary DOM recovery waits for confirmation on the same track before promoting a cross-episode preload', async () => {
+  const harness = await createTTMLHarness({ realDomMatcher: true });
+  const interceptor = harness.interceptor();
+  const cues = [
+    { startTime: 0, endTime: 2, text: 'A common line' },
+    { startTime: 3, endTime: 5, text: 'Different confirmed cue' }
+  ];
+  const preloadKey = harness.capture({ videoId: 'episode-A', language: 'en', text: JSON.stringify(cues), trackId: 'en-track' });
+  harness.switchPlayback('episode-B');
+  interceptor.applyDualSubtitleEnabled(false);
+  harness.capture({ videoId: 'episode-B', language: 'zh-Hant', text: 'Primary' });
+  interceptor.applyDualSubtitleEnabled(true);
+  let cueIndex = 0;
+  interceptor.sleep = async () => {
+    assert.equal(harness.readiness().secondary.ready, false, '第一句不得先提升');
+    const cue = cues[cueIndex++];
+    harness.setTimestamp(cue.startTime + 1);
+    harness.setNativeSubtitleText(cue.text);
+  };
+  harness.setPlaybackResult('current-language', { ok: true, value: { variant: 'current-language',
+    language: { code: 'zh-Hant', trackId: 'zh-track' } } });
+
+  const result = await interceptor.ensureSecondaryLanguageAvailableOnce('warm-preload', { timeoutMs: 1 });
+
+  assert.equal(result.source, 'dom-recovery');
+  assert.equal(cueIndex, 2);
+  assert.equal(harness.readiness().secondary.cacheKey, preloadKey);
+  assert.equal(harness.render().secondaryText, cues[1].text);
+  assert.deepEqual(harness.playbackCalls().filter(call => call.variant === 'switch-track').map(call => call.payload.trackId),
+    ['en-track', 'zh-track']);
 });
 
 test('a missed cue on the preferred track does not cool down recovery of a different same-language track', async () => {

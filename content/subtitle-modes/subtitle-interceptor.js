@@ -3793,14 +3793,23 @@ class SubtitleInterceptor {
     });
 
     // 使用 runMatchOnce 並傳入已收集的 sample，避免 findBestMatch 內部重複 collect
-    const result = await this.domOverlapMatcher.runMatchOnce(this.primaryLanguage, {
+    const discovery = this.primaryDiscovery;
+    const primaryLanguage = this.primaryLanguage;
+    const result = await this.domOverlapMatcher.runMatchOnce(primaryLanguage, {
       domSample: sample,
       source: 'polling'
     });
+    const context = this.getCurrentPlaybackContext();
+    if (this.primaryDiscovery !== discovery || discovery.state !== 'collecting') return;
+    if (this.primaryLanguage !== primaryLanguage ||
+        context.videoId !== discoveryContext.videoId || context.sessionId !== discoveryContext.sessionId ||
+        context.epoch !== discoveryContext.epoch || context.state !== discoveryContext.state) {
+      this.scheduleNextDiscoverySample();
+      return;
+    }
 
     if (result.matched) {
       const matchResult = result.result;
-      const context = this.getCurrentPlaybackContext();
       const parsedKey = this.parseCacheKey(matchResult.cacheKey);
 
       // 1. 記錄 MATCHED event（含 attribution 欄位供除錯）
@@ -4329,7 +4338,19 @@ class SubtitleInterceptor {
         });
       }
 
-      let sample = null;
+      const expectedTrack = nativeWork.ownedTarget || startTrack;
+      const verifyRecoveryTrack = async () => {
+        const result = await this.performPlayback('current-language', {}, nativeWork.context);
+        if (!isCurrent() || !result?.ok) return false;
+        if (this.sameNetflixTrack(result.value.language, expectedTrack)) return true;
+        // 已觀察到別條軌就永久放棄 ownership；使用者隨後切回目標軌也不能被 finally 蓋掉。
+        nativeWork.cancelled = true;
+        return false;
+      };
+      // 跨集比對的兩筆樣本必須屬於同一次切軌工作。
+      const confirmation = {};
+      let matchSample = null;
+      let matchResult = null;
       let paused = false;
       let previousSubtitle = nativeWork.subtitleBeforeSwitch;
       const sampleDeadline = Date.now() + SECONDARY_DOM_SAMPLE_WINDOW_MS;
@@ -4353,39 +4374,37 @@ class SubtitleInterceptor {
           }
           previousSubtitle = null;
         }
-        sample = this.domOverlapMatcher.collectDOMSample();
-        if (sample || paused) break;
+        const sample = this.domOverlapMatcher.collectDOMSample();
+        if (!sample) {
+          if (paused) break;
+          continue;
+        }
+        if (!await verifyRecoveryTrack()) return false;
+
+        matchSample = sample;
+        matchResult = await this.domOverlapMatcher.runMatchOnce(selected.code, {
+          domSample: sample,
+          source: 'secondary-dom-recovery',
+          targetTrack: selected,
+          confirmation
+        });
+        if (!isCurrent() || this.selectedSecondaryTrack !== selected) return false;
+        if (matchResult.failureReason !== 'confirmation-pending' || paused) break;
       }
-      if (!sample) {
+      if (!matchResult || matchResult.failureReason === 'confirmation-pending') {
+        const failureReason = matchResult ? 'confirmation-pending' : 'no-dom-sample';
         if (paused) {
           this._secondaryRecoveryCooldown.delete(cooldownKey);
           if (pending) pending.used = false;
         }
         this.deferSecondaryDomRecovery(paused ? 0 : recoveryStartedAt + SECONDARY_DOM_COOLDOWN_MS);
         this.recordDebugEvent('SECONDARY_DOM_RECOVERY_FAILED', {
-          reason: 'no-dom-sample',
-          detail: 'DOM sample unavailable under existing hide CSS'
+          reason: failureReason,
+          detail: matchResult ? 'second cue not confirmed within the sample window' : 'DOM sample unavailable under existing hide CSS'
         });
-        this._secondaryRecoveryLastResult = { success: false, reason: 'no-dom-sample' };
+        this._secondaryRecoveryLastResult = { success: false, reason: failureReason };
         return false;
       }
-
-      const expectedTrack = nativeWork.ownedTarget || startTrack;
-      const verifyRecoveryTrack = async () => {
-        const result = await this.performPlayback('current-language', {}, nativeWork.context);
-        if (!isCurrent() || !result?.ok) return false;
-        if (this.sameNetflixTrack(result.value.language, expectedTrack)) return true;
-        // 已觀察到別條軌就永久放棄 ownership；使用者隨後切回目標軌也不能被 finally 蓋掉。
-        nativeWork.cancelled = true;
-        return false;
-      };
-      if (!await verifyRecoveryTrack()) return false;
-
-      const matchResult = await this.domOverlapMatcher.runMatchOnce(selected.code, {
-        domSample: sample,
-        source: 'secondary-dom-recovery'
-      });
-      if (!isCurrent() || this.selectedSecondaryTrack !== selected) return false;
 
       if (!matchResult.matched) {
         this.recordDebugEvent('SECONDARY_DOM_RECOVERY_FAILED', {
@@ -4427,7 +4446,7 @@ class SubtitleInterceptor {
         overlapSample: {
           domText: match.domText || '',
           ttmlText: match.cueText || '',
-          timestamp: sample.timestamp
+          timestamp: matchSample.timestamp
         },
         matchedAt: Date.now()
       };

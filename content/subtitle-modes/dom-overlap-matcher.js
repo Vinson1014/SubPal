@@ -46,6 +46,8 @@ class DOMOverlapMatcher {
     this._maxDebounceTimer = null;
     this._pendingMatch = false;
     this.isMatching = false;
+    this.matchGeneration = 0;
+    this.primaryConfirmation = {};
     this.activeLanguage = null;
     this.onMatch = null;
   }
@@ -162,6 +164,8 @@ class DOMOverlapMatcher {
     this._observedContainer = null;
     this._pendingMatch = false;
     this.isMatching = false;
+    this.matchGeneration++;
+    this.primaryConfirmation = {};
     this.onMatch = null;
     this.activeLanguage = null;
     this.recordDebugEvent('WATCH_STOPPED', {});
@@ -330,33 +334,24 @@ class DOMOverlapMatcher {
     if (this.isMatching) return;
     if (!this.activeLanguage || !this.onMatch) return;
 
+    const generation = this.matchGeneration;
     this.isMatching = true;
     this.recordDebugEvent('WATCH_DEBOUNCE_FIRED', {});
 
     try {
       const sample = this.collectDOMSample();
-      if (!sample) {
-        this.isMatching = false;
-        return;
-      }
+      if (!sample) return;
 
       const result = await this.findBestMatch(this.activeLanguage, { domSample: sample });
 
-      if (this.onMatch) {
+      if (generation === this.matchGeneration && this.onMatch) {
         this.onMatch(result);
       }
     } catch (error) {
       this.log('Match handler error:', error.message);
       this.recordDebugEvent('WATCH_MATCH_ERROR', { error: error.message });
     } finally {
-      this.isMatching = false;
-
-      // If a mutation arrived while we were matching, re-schedule via debounce / max-wait
-      if (this._pendingMatch) {
-        this._pendingMatch = false;
-        this.recordDebugEvent('PENDING_MATCH_EXECUTING', {});
-        this._scheduleMatch();
-      }
+      this.finishMatch(generation);
     }
   }
 
@@ -526,12 +521,11 @@ class DOMOverlapMatcher {
       return [];
     }
 
-    const context = this.getCurrentContext();
     const candidates = [];
     const entries = Object.entries(response.value.entries);
 
     for (const [cacheKey, data] of entries) {
-      // 語言過濾：使用 base-code fallback matching
+      // 通用標籤可保留為候選，兩種明確中文書寫系統不能互用。
       if (!this.matchesLanguage(data?.language, languageCode)) {
         continue;
       }
@@ -591,10 +585,10 @@ class DOMOverlapMatcher {
   matchesLanguage(actual, target) {
     if (!actual || !target) return false;
     if (actual.toLowerCase() === target.toLowerCase()) return true;
-    // base-code fallback：如 zh-Hant → zh
-    const baseA = actual.split('-')[0].toLowerCase();
-    const baseB = target.split('-')[0].toLowerCase();
-    return baseA === baseB;
+    // 允許通用標籤（如 zh），但兩個不同的明確標籤不互用。
+    const [actualBase, actualQualifier] = actual.toLowerCase().split('-');
+    const [targetBase, targetQualifier] = target.toLowerCase().split('-');
+    return actualBase === targetBase && (!actualQualifier || !targetQualifier);
   }
 
   // ==================== Text Normalization & Unitization ====================
@@ -761,6 +755,8 @@ class DOMOverlapMatcher {
       matchedUnits,
       totalDomUnits: domLength,
       totalCueUnits: cueUnits.length,
+      cueAtTimestamp: matchingCues.some(cue => cue.startTime <= domSample.timestamp && domSample.timestamp <= cue.endTime),
+      cueStarts: matchingCues.map(cue => cue.startTime),
       threshold: domLength >= 6 ? 0.75 : 0.90,
       passing,
       // debug payload 保留 raw text
@@ -789,6 +785,7 @@ class DOMOverlapMatcher {
       matchedUnits: 0,
       totalDomUnits: 0,
       totalCueUnits: 0,
+      cueAtTimestamp: false,
       threshold: 0,
       passing: false,
       domText: null,
@@ -807,19 +804,57 @@ class DOMOverlapMatcher {
   // ==================== Ranking ====================
 
   /**
-   * 對所有通過門檻的結果排名
-   * 排序：score 高 → subtitlesCount 多 → requestTime 新
+   * 請求資訊只作排序與判斷是否需再確認；即使跨集，候選仍留在池中。
    */
   rankResults(results) {
-    const passing = results.filter(r => r.passing);
-
-    passing.sort((a, b) => {
+    results.sort((a, b) => {
+      if (a.passing !== b.passing) return Number(b.passing) - Number(a.passing);
+      if (a.crossContext !== b.crossContext) return Number(a.crossContext) - Number(b.crossContext);
+      if (a.targetTrackMatch !== b.targetTrackMatch) return Number(b.targetTrackMatch) - Number(a.targetTrackMatch);
+      if (a.cueAtTimestamp !== b.cueAtTimestamp) return Number(b.cueAtTimestamp) - Number(a.cueAtTimestamp);
       if (a.score !== b.score) return b.score - a.score;
       if (a.subtitlesCount !== b.subtitlesCount) return b.subtitlesCount - a.subtitlesCount;
       return b.requestTime - a.requestTime;
     });
 
-    return passing;
+    return results.filter(result => result.passing);
+  }
+
+  isCrossContextCandidate(candidate, context) {
+    const request = candidate.requestInfo;
+    const requestVideoId = request.derivedSubtitleVideo?.videoId || request.activePlayerVideoIdAtRequest;
+    const requestSession = request.sessionIdAtRequest || request.playbackSnapshot?.sessionId;
+    return candidate.cacheKey.split('_')[1] !== context.videoId ||
+      Boolean(requestVideoId && requestVideoId !== context.videoId) ||
+      Boolean(requestSession && requestSession !== context.sessionId);
+  }
+
+  confirmCandidate(ranked, sample, key, confirmation, previous) {
+    if (!previous && ranked.length === 1 && !ranked[0].crossContext) {
+      confirmation.pending = null;
+      return ranked[0];
+    }
+    const confirmed = previous ? ranked.filter(candidate => {
+      const earlier = previous.candidates.get(candidate.cacheKey);
+      return earlier?.rawContent === candidate.rawContent &&
+        !candidate.cueStarts.some(start => earlier.cueStarts.includes(start)) &&
+        earlier.cueText !== this.normalizeText(candidate.cueText);
+    }) : [];
+    if (confirmed.length === 1) {
+      confirmation.pending = null;
+      return confirmed[0];
+    }
+
+    // 多份仍吻合時保留交集；上一句與這句毫無交集，則以新樣本重新收集證據。
+    confirmation.pending = {
+      key, text: sample.normalizedText, timestamp: sample.timestamp,
+      candidates: new Map((confirmed.length ? confirmed : ranked).map(candidate => [
+        candidate.cacheKey, {
+          rawContent: candidate.rawContent, cueStarts: candidate.cueStarts, cueText: this.normalizeText(candidate.cueText)
+        }
+      ]))
+    };
+    return null;
   }
 
   // ==================== Main Entry ====================
@@ -833,6 +868,8 @@ class DOMOverlapMatcher {
    */
   async findBestMatch(languageCode, options = {}) {
     this.recordDebugEvent('MATCH_STARTED', { languageCode, hasExternalSample: !!options?.domSample });
+    const generation = this.matchGeneration;
+    const context = this.getCurrentContext();
 
     // Step 1: 收集 DOM sample（支援外部傳入，避免同一 attempt 重複 collect）
     const domSample = options?.domSample || this.collectDOMSample();
@@ -846,8 +883,29 @@ class DOMOverlapMatcher {
       };
     }
 
+    const targetTrack = options.targetTrack ?? context.currentTrack;
+    const contextKey = current => JSON.stringify([
+      current.videoId, current.sessionId, current.epoch, current.state, languageCode,
+      (options.targetTrack ?? current.currentTrack)?.trackId ?? null,
+      (options.targetTrack ?? current.currentTrack)?.code ?? null
+    ]);
+    const key = contextKey(context);
+    if (context.state !== 'ready' || domSample.videoId !== context.videoId || domSample.epoch !== context.epoch) {
+      return { matched: false, failureReason: 'stale-dom-sample', allResults: [] };
+    }
+    const confirmation = options.confirmation ?? this.primaryConfirmation;
+    const previous = confirmation.pending?.key === key ? confirmation.pending : null;
+    // 同句停留或重繪不提供新證據，也不需要再讀一次完整候選池。
+    if (previous && (domSample.normalizedText === previous.text ||
+        Math.abs(domSample.timestamp - previous.timestamp) <= this.cueWindowMs / 1000)) {
+      return { matched: false, result: null, allResults: [], failureReason: 'confirmation-pending' };
+    }
+
     // Step 2: 取得候選
     const candidates = await this.fetchCandidates(languageCode);
+    if (generation !== this.matchGeneration || key !== contextKey(this.getCurrentContext())) {
+      return { matched: false, failureReason: 'stale-dom-sample', allResults: [] };
+    }
     if (candidates.length === 0) {
       this.recordDebugEvent('MATCH_FAILED_NO_CANDIDATES', { languageCode });
       return {
@@ -859,14 +917,18 @@ class DOMOverlapMatcher {
     }
 
     // Step 3: 評分
-    const allResults = candidates.map(candidate =>
-      this.scoreCandidate(domSample, candidate)
-    );
+    const allResults = candidates.map(candidate => ({
+      ...this.scoreCandidate(domSample, candidate),
+      crossContext: this.isCrossContextCandidate(candidate, context),
+      targetTrackMatch: targetTrack?.trackId != null &&
+        candidate.requestInfo.currentTrackAtRequest?.trackId === targetTrack.trackId
+    }));
 
     // Step 4: 排名
     const ranked = this.rankResults(allResults);
 
     if (ranked.length === 0) {
+      if (previous) confirmation.pending = null;
       this.recordDebugEvent('MATCH_FAILED_NO_PASSING', {
         languageCode,
         totalCandidates: candidates.length,
@@ -886,7 +948,11 @@ class DOMOverlapMatcher {
       };
     }
 
-    const best = ranked[0];
+    const best = this.confirmCandidate(ranked, domSample, key, confirmation, previous);
+    if (!best) {
+      this.recordDebugEvent('MATCH_CONFIRMATION_PENDING', { languageCode, passingCandidateCount: ranked.length });
+      return { matched: false, result: null, allResults, failureReason: 'confirmation-pending' };
+    }
 
     this.recordDebugEvent('MATCH_SUCCEEDED', {
       languageCode,
@@ -912,9 +978,11 @@ class DOMOverlapMatcher {
    * @param {Object} [options]
    * @param {Object} [options.domSample] - 外部傳入的 DOM sample
    * @param {string} [options.source] - 呼叫來源（用於 debug event）
+   * @param {Object} [options.targetTrack] - 已由呼叫端驗證的目標原生軌
+   * @param {Object} [options.confirmation] - 同一次切軌採樣共用的確認狀態
    * @returns {Promise<Object>} findBestMatch 的結果
    */
-  async runMatchOnce(languageCode, { domSample, source } = {}) {
+  async runMatchOnce(languageCode, { domSample, source, targetTrack, confirmation } = {}) {
     // Real shared match lock: if matcher is busy (observer _executeMatch or another runMatchOnce),
     // mark pending and return immediately instead of running fetchCandidates/parse in parallel.
     if (this.isMatching) {
@@ -928,20 +996,24 @@ class DOMOverlapMatcher {
       };
     }
 
+    const generation = this.matchGeneration;
     this.isMatching = true;
     this.recordDebugEvent('RUN_MATCH_ONCE', { languageCode, source: source || 'unknown' });
 
     try {
-      return await this.findBestMatch(languageCode, { domSample });
+      return await this.findBestMatch(languageCode, { domSample, targetTrack, confirmation });
     } finally {
-      this.isMatching = false;
+      this.finishMatch(generation);
+    }
+  }
 
-      // If a pending match was queued while we were matching, re-schedule via debounce / max-wait
-      if (this._pendingMatch) {
-        this._pendingMatch = false;
-        this.recordDebugEvent('PENDING_MATCH_EXECUTING', {});
-        this._scheduleMatch();
-      }
+  finishMatch(generation) {
+    if (generation !== this.matchGeneration) return;
+    this.isMatching = false;
+    if (this._pendingMatch) {
+      this._pendingMatch = false;
+      this.recordDebugEvent('PENDING_MATCH_EXECUTING', {});
+      this._scheduleMatch();
     }
   }
 
