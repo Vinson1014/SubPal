@@ -66,6 +66,8 @@ async function createTTMLHarness({
   const ingressInstances = [];
   const internalEvents = [];
   const internalHandlers = new Map();
+  const notifyInternalHandlers = (type, event) =>
+    [...(internalHandlers.get(type) ?? [])].map(handler => handler(event));
   const uiHandlers = new Map();
   const pendingInternalEvents = [];
   const intervals = [];
@@ -163,15 +165,18 @@ async function createTTMLHarness({
   const messaging = await createSyntheticModule(sandbox, 'messaging.js', {
     sendMessage: async () => ({}),
     registerInternalEventHandler(type, handler) {
-      internalHandlers.set(type, handler);
-      return () => internalHandlers.delete(type);
+      const handlers = internalHandlers.get(type) ?? new Set();
+      handlers.add(handler);
+      internalHandlers.set(type, handlers);
+      return () => handlers.delete(handler);
     },
     dispatchInternalEvent(event) {
       internalEvents.push(event);
       // 對齊正式初始化順序：UI 先註冊，interceptor 後註冊。
       uiHandlers.get(event.type)?.(event);
-      const result = internalHandlers.get(event.type)?.(event);
-      if (result) pendingInternalEvents.push(Promise.resolve(result));
+      for (const result of notifyInternalHandlers(event.type, event)) {
+        if (result) pendingInternalEvents.push(Promise.resolve(result));
+      }
     }
   });
   const videoInfo = await createSyntheticModule(sandbox, 'video-info.js', {
@@ -429,12 +434,14 @@ async function createTTMLHarness({
         while (pendingInternalEvents.length) await Promise.all(pendingInternalEvents.splice(0));
         return;
       }
-      return internalHandlers.get('PLAYBACK_CONTEXT_POLLED')?.({ context: { ...context }, reason: 'poll' });
+      return Promise.all(notifyInternalHandlers('PLAYBACK_CONTEXT_POLLED', { context: { ...context }, reason: 'poll' }));
     },
     setTrackListRevision(revision) { context.trackListRevision = revision; },
     changeContext(update) {
       context = { ...context, ...update };
-      return internalHandlers.get('PLAYBACK_CONTEXT_CHANGED')?.({ context: { ...context }, reason: 'fixture-context-change' });
+      return Promise.all(notifyInternalHandlers('PLAYBACK_CONTEXT_CHANGED', {
+        context: { ...context }, reason: 'fixture-context-change'
+      }));
     },
     capture({ videoId, language, text, requestTime, trackId }) {
       const cacheKey = `${language}_${videoId}_fixture_${trackId || 'track'}`;
@@ -457,8 +464,13 @@ async function createTTMLHarness({
       await interceptor.checkExistingCache();
     },
     switchPlayback(videoId) {
+      const oldVideoId = context.videoId;
       context = createPlaybackContext(videoId, context.epoch + 1);
-      interceptor.cleanupOldVideoCache(videoId);
+      if (manager) {
+        messaging.namespace.dispatchInternalEvent({ type: 'VIDEO_ID_CHANGED', oldVideoId, newVideoId: videoId });
+      } else {
+        interceptor.cleanupOldVideoCache(videoId);
+      }
     },
     render() {
       interceptor.updateSubtitleDisplay();
@@ -472,6 +484,7 @@ async function createTTMLHarness({
     },
     stop() {
       interceptor.stop();
+      manager?.cleanup();
     },
     ingressListenerCount() {
       return window.listenerCount('subpal-ttml-acquisition-captured');
@@ -540,6 +553,77 @@ function captureActiveEpisode(harness, videoId, label, requestTime) {
   });
   return { primaryCacheKey, secondaryCacheKey };
 }
+
+test('a fresh poll with the previous player keeps the new episode transitioning and cannot reactivate old subtitles', async t => {
+  const harness = await createTTMLHarness({ prepareSecondary: false, realContextPoll: true });
+  t.after(() => harness.stop());
+  const interceptor = harness.interceptor();
+  harness.setPlaybackResult('original-language', { ok: true, value: { variant: 'original-language', originalLanguage: {
+    status: 'resolved', reason: 'native-audio-language', baseLanguage: 'en', languages: ['en']
+  } } });
+  interceptor.applyConfiguredSecondaryLanguage('auto');
+  captureActiveEpisode(harness, 'episode-A', 'A');
+  assert.equal((await interceptor.ensureSecondaryLanguageAvailableOnce('first-episode')).success, true);
+  assert.deepEqual(harness.render(), { primaryText: 'A primary', secondaryText: 'A secondary', secondaryLanguage: 'en' });
+  interceptor.setupEventHandlers();
+  harness.internalEvents.length = 0;
+  harness.playbackCalls().length = 0;
+
+  harness.switchPlayback('episode-B');
+  const transition = harness.readiness().context;
+  const stalePlayer = {
+    pageUrlVideoId: 'episode-B', playerApiVideoId: 'episode-A', movieId: 'episode-A',
+    selectedSessionId: 'watch-episode-A', selectedSessionReason: 'watch-reasonable-playback-state',
+    sessionSelectionConfidence: 'medium', currentTime: 179, duration: 180,
+    currentTrack: { code: 'zh-Hant', trackId: 'old-track' }, trackListRevision: 5
+  };
+  const setSnapshot = playback =>
+    harness.setPlaybackResult('context-snapshot', { ok: true, value: { variant: 'context-snapshot', playback } });
+  interceptor.isActive = true;
+  for (const snapshot of [
+    stalePlayer,
+    { ...stalePlayer, playerApiVideoId: null, movieId: null },
+    { ...stalePlayer, playerApiVideoId: 'episode-B', selectedSessionId: 'watch-episode-B',
+      selectedSessionReason: 'watch-player-api-video-id-match', sessionSelectionConfidence: 'high' }
+  ]) {
+    setSnapshot(snapshot);
+    await harness.poll();
+  }
+
+  const contextEvents = () => harness.internalEvents.filter(event => event.type.startsWith('PLAYBACK_CONTEXT_'))
+    .map(({ type, context }) => [type, context.videoId, context.state, context.epoch]);
+  const transitionEvents = [
+    ['PLAYBACK_CONTEXT_CHANGED', 'episode-B', 'transitioning', transition.epoch],
+    ['PLAYBACK_CONTEXT_POLLED', 'episode-B', 'transitioning', transition.epoch],
+    ['PLAYBACK_CONTEXT_POLLED', 'episode-B', 'transitioning', transition.epoch],
+    ['PLAYBACK_CONTEXT_POLLED', 'episode-B', 'transitioning', transition.epoch]
+  ];
+  assert.deepEqual(contextEvents(), transitionEvents);
+  assert.equal(harness.readiness().context.sessionId, null);
+  assert.equal(harness.readiness().context.currentTrack, null);
+  assert.equal(harness.readiness().context.trackListRevision, null);
+  captureActiveEpisode(harness, 'episode-A', 'stale A');
+  assert.equal(harness.readiness().primary.ready, false);
+  assert.equal(harness.readiness().secondary.ready, false);
+  assert.equal(harness.render().primaryText, '');
+  assert.equal(harness.render().secondaryText, '');
+  assert.deepEqual(harness.playbackCalls().map(call => call.variant), Array(3).fill('context-snapshot'));
+
+  setSnapshot({
+    ...stalePlayer, playerApiVideoId: null, movieId: 'episode-B', selectedSessionId: 'watch-episode-B',
+    selectedSessionReason: 'watch-movie-id-match', sessionSelectionConfidence: 'high',
+    currentTrack: null, trackListRevision: null
+  });
+  await harness.poll();
+  assert.deepEqual(contextEvents().slice(transitionEvents.length), [
+    ['PLAYBACK_CONTEXT_CHANGED', 'episode-B', 'ready', transition.epoch + 1],
+    ['PLAYBACK_CONTEXT_POLLED', 'episode-B', 'ready', transition.epoch + 1]
+  ]);
+  assert.equal(harness.readiness().context.sessionId, 'watch-episode-B');
+  captureActiveEpisode(harness, 'episode-B', 'B');
+  assert.equal((await interceptor.ensureSecondaryLanguageAvailableOnce('next-episode')).success, true);
+  assert.deepEqual(harness.render(), { primaryText: 'B primary', secondaryText: 'B secondary', secondaryLanguage: 'en' });
+});
 
 test('first cue handoff hides native subtitles without waiting for another cue', async () => {
   const harness = await createTTMLHarness({ prepareSecondary: false });

@@ -95,9 +95,15 @@ class PlaybackContextManager {
       ...this.context,
       epoch: this.context.epoch + 1,
       videoId: newVideoId,
+      sessionId: null,
+      currentTrack: null,
       state: 'transitioning',
       updatedAt: Date.now(),
-      source: 'VIDEO_ID_CHANGED'
+      source: 'VIDEO_ID_CHANGED',
+      snapshot: null,
+      trackListRevision: null,
+      selectedSessionReason: null,
+      sessionSelectionConfidence: 'none'
     };
 
     this.recordDebugEvent('VIDEO_ID_CHANGED', {
@@ -168,7 +174,7 @@ class PlaybackContextManager {
         this.context = {
           ...this.context,
           snapshot: playback,
-          trackListRevision: playback.trackListRevision ?? this.context.trackListRevision ?? null,
+          trackListRevision: nextContext.trackListRevision ?? this.context.trackListRevision ?? null,
           updatedAt: Date.now(),
           source: reason
         };
@@ -214,10 +220,15 @@ class PlaybackContextManager {
   }
 
   deriveContextFromPlayback(playback, source) {
-    const selectedSessionId = playback?.selectedSessionId || playback?.sessionId || null;
+    const routeVideoId = playback?.pageUrlVideoId ? String(playback.pageUrlVideoId) : null;
+    const playerVideoIds = [playback?.playerApiVideoId, playback?.movieId].filter(Boolean);
+    // 自動接續時網址可能已更新，但舊集的 watch session 仍可讀到。
+    const routeMatchesPlayer = routeVideoId !== null && playerVideoIds.length > 0 &&
+      playerVideoIds.every(id => String(id) === routeVideoId);
+    const selectedSessionId = routeMatchesPlayer ? playback.selectedSessionId || playback.sessionId : null;
     const selectedSessionIdString = selectedSessionId ? String(selectedSessionId) : null;
-    const selectedSessionReason = playback?.selectedSessionReason || null;
-    const sessionSelectionConfidence = playback?.sessionSelectionConfidence || 'none';
+    const selectedSessionReason = routeMatchesPlayer ? playback.selectedSessionReason || null : null;
+    const sessionSelectionConfidence = routeMatchesPlayer ? playback.sessionSelectionConfidence || 'none' : 'none';
     const hasTrustedWatchSession =
       selectedSessionIdString &&
       selectedSessionIdString.startsWith('watch-') &&
@@ -225,12 +236,7 @@ class PlaybackContextManager {
       selectedSessionReason !== 'player-helper-session-fallback' &&
       selectedSessionReason !== 'first-open-session-fallback';
 
-    const activeVideoId = playback?.playerApiVideoId ||
-      playback?.movieId ||
-      playback?.pageUrlVideoId ||
-      null;
-
-    const currentTrack = playback?.currentTrack ? {
+    const currentTrack = routeMatchesPlayer && playback.currentTrack ? {
       code: playback.currentTrack.code || null,
       name: playback.currentTrack.name || null,
       trackId: playback.currentTrack.trackId ?? null,
@@ -242,15 +248,15 @@ class PlaybackContextManager {
 
     return {
       epoch: this.context.epoch,
-      videoId: activeVideoId ? String(activeVideoId) : null,
+      videoId: routeVideoId,
       sessionId: selectedSessionIdString,
       currentTrack,
-      state: activeVideoId && hasTrustedWatchSession ? 'ready' : 'transitioning',
+      state: hasTrustedWatchSession ? 'ready' : 'transitioning',
       startedAt: this.context.startedAt,
       updatedAt: Date.now(),
       source,
       snapshot: playback,
-      trackListRevision: playback.trackListRevision ?? null,
+      trackListRevision: routeMatchesPlayer ? playback.trackListRevision ?? null : null,
       selectedSessionReason,
       sessionSelectionConfidence
     };
