@@ -49,9 +49,14 @@ async function createSyntheticModule(context, identifier, exports) {
   return module;
 }
 
-async function createTTMLHarness({ prepareSecondary = true, domSample = null, domMatchResult = null, realContextPoll = false, runtimeImportGate = null } = {}) {
+async function createTTMLHarness({
+  prepareSecondary = true, domSample = null, domMatchResult = null, realContextPoll = false, runtimeImportGate = null
+} = {}) {
   let context = createPlaybackContext('episode-A', 1);
   let currentTimestamp = 1;
+  let clockOffset = 0;
+  let videoPaused = false;
+  let nativeSubtitleNode = null;
   const rawCache = new Map();
   const rendered = [];
   const genericPageRpcCalls = [];
@@ -122,11 +127,18 @@ async function createTTMLHarness({ prepareSecondary = true, domSample = null, do
     listenerCount(type) { return eventListeners.get(type)?.size ?? 0; }
   };
   const sandbox = vm.createContext({
-    Date,
+    Date: class extends Date { static now() { return Date.now() + clockOffset; } },
     Promise,
     console: { log() {}, warn() {}, error(message) { errors.push(message); } },
     window,
-    document: { getElementById() { return null; }, querySelector() { return null; } },
+    document: {
+      getElementById() { return null; },
+      querySelector(selector) {
+        if (selector === 'video') return { paused: videoPaused };
+        if (selector === '.player-timedtext-text-container') return nativeSubtitleNode;
+        return null;
+      }
+    },
     setTimeout,
     clearTimeout,
     setInterval(callback, delay) { intervals.push({ callback, delay }); return intervals.length; },
@@ -207,7 +219,7 @@ async function createTTMLHarness({ prepareSecondary = true, domSample = null, do
       stopWatching() {}
       isWatching() { return false; }
       getDebugInfo() { return {}; }
-      collectDOMSample() { return domSample; }
+      collectDOMSample() { return typeof domSample === 'function' ? domSample() : domSample; }
       async runMatchOnce(language) {
         matcherLanguages.push(language);
         if (domMatchResult) return domMatchResult;
@@ -401,6 +413,12 @@ async function createTTMLHarness({ prepareSecondary = true, domSample = null, do
     async settleRuntime() { await new Promise(resolve => setImmediate(resolve)); },
     setContextState(state) { context.state = state; },
     setTimestamp(timestamp) { currentTimestamp = timestamp; },
+    advanceClock(milliseconds) { clockOffset += milliseconds; },
+    setVideoPaused(value) { videoPaused = value; },
+    setNativeSubtitleText(text, remount = false) {
+      if (remount || !nativeSubtitleNode) nativeSubtitleNode = { textContent: text };
+      else nativeSubtitleNode.textContent = text;
+    },
     createInterceptor() { return new module.namespace.SubtitleInterceptor(); },
     async poll() {
       if (realContextPoll) {
@@ -1523,6 +1541,343 @@ test('native primary and legacy secondary operations wait for secondary acquisit
     ['en-track', 'zh-track', 'ja', 'zh-track']);
 });
 
+test('secondary DOM recovery uses the warm raw pool through a cue gap before the network deadline', async t => {
+  for (const alreadyOnSecondary of [false, true]) {
+    await t.test(alreadyOnSecondary ? 'uses the current target track without switching' : 'switches once and restores', async () => {
+      const requestInfo = createRequestInfo('episode-A', 'en');
+      let samples = 0;
+      let networkDeadlineReached = false;
+      const harness = await createTTMLHarness({
+        domSample: () => {
+          assert.equal(networkDeadlineReached, false, 'warm pool must be sampled before network timeout');
+          return ++samples === 1 ? null : { text: 'Next secondary cue', timestamp: 1 };
+        },
+        domMatchResult: { matched: true, result: {
+          cacheKey: 'en_episode-B_fixture_en-track', language: 'en', rawContent: 'Next secondary cue', requestInfo,
+          score: 1, matchedUnits: 8, totalDomUnits: 8
+        } }
+      });
+      const interceptor = harness.interceptor();
+      const waitForInterception = interceptor.waitForInterception.bind(interceptor);
+      interceptor.waitForInterception = async (...args) => {
+        const result = await waitForInterception(...args);
+        networkDeadlineReached = result.reason === 'timeout';
+        return result;
+      };
+      interceptor.applyDualSubtitleEnabled(false);
+      harness.capture({ videoId: 'episode-A', language: 'zh-Hant', text: 'primary' });
+      harness.capture({ videoId: 'episode-B', language: 'en', text: 'Next secondary cue', trackId: 'en-track' });
+      interceptor.applyDualSubtitleEnabled(true);
+      // Netflix 可能已在新軌重繪，但這句文字剛好和上一軌一樣。
+      if (!alreadyOnSecondary) harness.setNativeSubtitleText('Next secondary cue');
+      interceptor.sleep = async () => { harness.setNativeSubtitleText('Next secondary cue', true); };
+      const startingTrack = alreadyOnSecondary ? { code: 'en', trackId: 'en-track' } : { code: 'zh-Hant', trackId: 'zh-track' };
+      harness.setPlaybackResult('current-language', { ok: true, value: {
+        variant: 'current-language', language: startingTrack
+      } });
+
+      const result = await interceptor.ensureSecondaryLanguageAvailableOnce('initial', { timeoutMs: 1 });
+
+      assert.equal(result.source, 'dom-recovery');
+      assert.equal(harness.render().primaryText, 'primary');
+      assert.equal(harness.render().secondaryText, 'Next secondary cue');
+      assert.deepEqual(harness.playbackCalls().filter(call => call.variant === 'switch-track').map(call => call.payload.trackId),
+        alreadyOnSecondary ? [] : ['en-track', 'zh-track']);
+    });
+  }
+});
+
+test('a missed cue on the preferred track does not cool down recovery of a different same-language track', async () => {
+  const full = { code: 'en', trackId: 'en-track', trackType: 'PRIMARY', rawTrackType: 'SUBTITLES' };
+  const cc = { code: 'en', trackId: 'en-cc', trackType: 'ASSISTIVE', rawTrackType: 'CLOSEDCAPTIONS' };
+  const primary = { code: 'zh-Hant', trackId: 'zh-track', trackType: 'PRIMARY', rawTrackType: 'SUBTITLES' };
+  const requestInfo = createRequestInfo('episode-A', 'en');
+  requestInfo.currentTrackAtRequest = cc;
+  let native = primary;
+  const harness = await createTTMLHarness({
+    prepareSecondary: false,
+    domSample: () => native === cc ? { text: 'Caption fallback', timestamp: 1 } : null,
+    domMatchResult: { matched: true, result: {
+      cacheKey: 'en_episode-B_fixture_en-cc', language: 'en', rawContent: 'Caption fallback', requestInfo,
+      score: 1, matchedUnits: 8, totalDomUnits: 8
+    } }
+  });
+  const interceptor = harness.interceptor();
+  interceptor.applyDualSubtitleEnabled(false);
+  harness.capture({ videoId: 'episode-A', language: 'zh-Hant', text: 'primary' });
+  harness.capture({ videoId: 'episode-B', language: 'en', text: 'Caption fallback', trackId: cc.trackId });
+  interceptor.applyDualSubtitleEnabled(true);
+  interceptor.sleep = async () => {};
+  harness.setPlaybackResult('available-languages', { ok: true, value: {
+    variant: 'available-languages', languages: [full, cc, primary]
+  } });
+  harness.setPlaybackResult('current-language', () => ({ ok: true, value: { variant: 'current-language', language: native } }));
+  harness.setPlaybackResult('switch-track', input => {
+    native = input.payload.trackId === full.trackId ? full : primary;
+    return { ok: true, value: { variant: input.variant, language: native } };
+  });
+  harness.setPlaybackResult('switch-secondary-language', input => {
+    assert.deepEqual(Array.from(input.payload.excludedTrackIds), [full.trackId]);
+    native = cc;
+    return { ok: true, value: { variant: input.variant, language: native } };
+  });
+
+  const result = await interceptor.ensureSecondaryLanguageAvailableOnce('warm-same-language-fallback', { timeoutMs: 1 });
+
+  assert.equal(result.source, 'dom-recovery');
+  assert.equal(result.selectedTrack.trackId, cc.trackId);
+  assert.equal(harness.render().secondaryText, 'Caption fallback');
+  assert.equal(native.trackId, primary.trackId);
+});
+
+test('manual warm recovery retries when the primary DOM observer releases the matcher', async () => {
+  const requestInfo = createRequestInfo('episode-A', 'en');
+  const harness = await createTTMLHarness({
+    realContextPoll: true, domSample: { text: 'Cached cue after observer', timestamp: 1 },
+    domMatchResult: { matched: true, result: {
+      cacheKey: 'en_episode-B_fixture_en-track', language: 'en', rawContent: 'Cached cue after observer', requestInfo,
+      score: 1, matchedUnits: 8, totalDomUnits: 8
+    } }
+  });
+  const interceptor = harness.interceptor();
+  interceptor.setupEventHandlers();
+  interceptor.applyDualSubtitleEnabled(false);
+  harness.capture({ videoId: 'episode-A', language: 'zh-Hant', text: 'primary' });
+  harness.capture({ videoId: 'episode-B', language: 'en', text: 'Cached cue after observer', trackId: 'en-track' });
+  interceptor.applyDualSubtitleEnabled(true);
+  interceptor.isActive = true;
+  interceptor.domOverlapMatcher = { isWatching: () => true };
+  harness.setPlaybackResult('current-language', { ok: true, value: {
+    variant: 'current-language', language: { code: 'en', trackId: 'en-track' }
+  } });
+
+  assert.equal((await interceptor.ensureSecondaryLanguageAvailableOnce('initial', { timeoutMs: 1 })).success, false);
+  await harness.poll();
+  assert.equal(harness.render().secondaryText, '');
+
+  interceptor.domOverlapMatcher = null;
+  await harness.poll();
+  assert.equal(harness.render().secondaryText, 'Cached cue after observer');
+  assert.equal(harness.playbackCalls().some(call => call.variant.startsWith('switch-')), false);
+});
+
+test('secondary recovery disregards the previous native cue and does not restore over a user switch', async () => {
+  const requestInfo = createRequestInfo('episode-A', 'en');
+  const harness = await createTTMLHarness({
+    domSample: { text: 'Old primary cue', timestamp: 1 },
+    domMatchResult: { matched: true, result: {
+      cacheKey: 'en_episode-B_fixture_en-track', language: 'en', rawContent: 'wrong cue', requestInfo,
+      score: 1, matchedUnits: 8, totalDomUnits: 8
+    } }
+  });
+  const interceptor = harness.interceptor();
+  interceptor.applyDualSubtitleEnabled(false);
+  harness.capture({ videoId: 'episode-A', language: 'zh-Hant', text: 'primary' });
+  harness.capture({ videoId: 'episode-B', language: 'en', text: 'wrong cue', trackId: 'en-track' });
+  interceptor.applyDualSubtitleEnabled(true);
+  harness.setNativeSubtitleText('Old primary cue');
+  harness.setPlaybackResult('current-language', { ok: true, value: {
+    variant: 'current-language', language: { code: 'zh-Hant', trackId: 'zh-track' }
+  } });
+  interceptor.sleep = async () => {
+    harness.setNativeSubtitleText('User selected track');
+    let trackReads = 0;
+    // 使用者先選別軌，再手動選回目標軌；finally 不能把切回目標視為仍持有 ownership。
+    harness.setPlaybackResult('current-language', () => ({ ok: true, value: {
+      variant: 'current-language', language: { code: 'en', trackId: ++trackReads === 1 ? 'user-en-cc' : 'en-track' }
+    } }));
+  };
+
+  assert.equal((await interceptor.ensureSecondaryLanguageAvailableOnce('initial', { timeoutMs: 1 })).success, false);
+  assert.equal(harness.render().primaryText, 'primary');
+  assert.equal(harness.render().secondaryText, '');
+  assert.deepEqual(harness.playbackCalls().filter(call => call.variant === 'switch-track').map(call => call.payload.trackId),
+    ['en-track']);
+});
+
+test('secondary recovery retries a missed native cue after cooldown on the normal context poll', async () => {
+  const requestInfo = createRequestInfo('episode-A', 'en');
+  let sample = null;
+  const harness = await createTTMLHarness({
+    realContextPoll: true, domSample: () => sample,
+    domMatchResult: { matched: true, result: {
+      cacheKey: 'en_episode-B_fixture_en-track', language: 'en', rawContent: 'Later secondary cue', requestInfo,
+      score: 1, matchedUnits: 8, totalDomUnits: 8
+    } }
+  });
+  const interceptor = harness.interceptor();
+  interceptor.setupEventHandlers();
+  interceptor.applyDualSubtitleEnabled(false);
+  harness.capture({ videoId: 'episode-A', language: 'zh-Hant', text: 'primary' });
+  harness.capture({ videoId: 'episode-B', language: 'en', text: 'Later secondary cue', trackId: 'en-track' });
+  interceptor.applyDualSubtitleEnabled(true);
+  interceptor.isActive = true;
+  interceptor.sleep = async () => {};
+  harness.setPlaybackResult('current-language', { ok: true, value: {
+    variant: 'current-language', language: { code: 'zh-Hant', trackId: 'zh-track' }
+  } });
+  const switchedTracks = () => harness.playbackCalls().filter(call => call.variant === 'switch-track')
+    .map(call => call.payload.trackId);
+
+  assert.equal((await interceptor.ensureSecondaryLanguageAvailableOnce('initial', { timeoutMs: 1 })).success, false);
+  sample = { text: 'Later secondary cue', timestamp: 1 };
+  await harness.poll();
+  assert.deepEqual(switchedTracks(), ['en-track', 'zh-track']);
+  assert.equal(harness.render().secondaryText, '');
+
+  harness.advanceClock(60_001);
+  await harness.poll();
+  await harness.poll();
+  assert.equal(harness.render().primaryText, 'primary');
+  assert.equal(harness.render().secondaryText, 'Later secondary cue');
+  assert.deepEqual(switchedTracks(), ['en-track', 'zh-track', 'en-track', 'zh-track']);
+});
+
+test('manual secondary DOM recovery resumes after a pause during both the first attempt and its retry', async () => {
+  const requestInfo = createRequestInfo('episode-A', 'en');
+  let sample = null;
+  const harness = await createTTMLHarness({
+    realContextPoll: true, domSample: () => sample,
+    domMatchResult: { matched: true, result: {
+      cacheKey: 'en_episode-B_fixture_en-track', language: 'en', rawContent: 'Resumed cue', requestInfo,
+      score: 1, matchedUnits: 8, totalDomUnits: 8
+    } }
+  });
+  const interceptor = harness.interceptor();
+  interceptor.setupEventHandlers();
+  interceptor.applyDualSubtitleEnabled(false);
+  harness.capture({ videoId: 'episode-A', language: 'zh-Hant', text: 'primary' });
+  harness.capture({ videoId: 'episode-B', language: 'en', text: 'Resumed cue', trackId: 'en-track' });
+  interceptor.applyDualSubtitleEnabled(true);
+  interceptor.isActive = true;
+  harness.setPlaybackResult('current-language', { ok: true, value: {
+    variant: 'current-language', language: { code: 'zh-Hant', trackId: 'zh-track' }
+  } });
+  interceptor.sleep = async () => { harness.setVideoPaused(true); };
+  const switchedTracks = () => harness.playbackCalls().filter(call => call.variant === 'switch-track')
+    .map(call => call.payload.trackId);
+
+  assert.equal((await interceptor.ensureSecondaryLanguageAvailableOnce('initial', { timeoutMs: 1 })).success, false);
+  await harness.poll();
+  assert.deepEqual(switchedTracks(), ['en-track', 'zh-track']);
+
+  harness.setVideoPaused(false);
+  await harness.poll();
+  assert.deepEqual(switchedTracks(), ['en-track', 'zh-track', 'en-track', 'zh-track']);
+
+  sample = { text: 'Resumed cue', timestamp: 1 };
+  harness.setVideoPaused(false);
+  await harness.poll();
+  assert.equal(harness.render().secondaryText, 'Resumed cue');
+  assert.deepEqual(switchedTracks(), ['en-track', 'zh-track', 'en-track', 'zh-track', 'en-track', 'zh-track']);
+});
+
+test('manual secondary retries a temporarily unreadable track list and uses the existing TTML', async () => {
+  const harness = await createTTMLHarness({ prepareSecondary: false, realContextPoll: true });
+  const interceptor = harness.interceptor();
+  const english = { code: 'en', trackId: 'en-track', trackType: 'PRIMARY', rawTrackType: 'SUBTITLES',
+    isNoneTrack: false, isForcedNarrative: false };
+  let listReady = false;
+  harness.setPlaybackResult('available-languages', () => listReady ?
+    { ok: true, value: { variant: 'available-languages', languages: [english] } } :
+    { ok: false, error: { kind: 'transport-failed', code: 'timeout', retryable: true } });
+  interceptor.setupEventHandlers();
+  interceptor.applyDualSubtitleEnabled(false);
+  harness.capture({ videoId: 'episode-A', language: 'zh-Hant', text: 'primary' });
+  harness.capture({ videoId: 'episode-A', language: 'en', text: 'cached secondary', trackId: english.trackId });
+  interceptor.applyDualSubtitleEnabled(true);
+  interceptor.isActive = true;
+
+  assert.equal((await interceptor.ensureSecondaryLanguageAvailableOnce('initial')).success, false);
+  assert.equal(harness.render().secondaryText, '');
+
+  listReady = true;
+  await harness.poll();
+  await harness.poll();
+  assert.equal(harness.render().primaryText, 'primary');
+  assert.equal(harness.render().secondaryText, 'cached secondary');
+  assert.equal(harness.playbackCalls().filter(call => call.variant === 'available-languages').length, 2);
+  assert.equal(harness.playbackCalls().some(call => call.variant.startsWith('switch-')), false);
+});
+
+test('late TTML recovers auto secondary after ordinary attempts are exhausted', async t => {
+  for (const needsDomMatch of [false, true]) {
+    await t.test(needsDomMatch ? 'late candidate needs native attribution' : 'late verified TTML needs no switch', async () => {
+      const requestInfo = createRequestInfo('episode-A', 'en');
+      const harness = await createTTMLHarness({
+        prepareSecondary: false, realContextPoll: true,
+        domSample: { text: 'Late secondary cue', timestamp: 1 },
+        domMatchResult: { matched: true, result: {
+          cacheKey: 'en_episode-B_fixture_en-track', language: 'en', rawContent: 'Late secondary cue', requestInfo,
+          score: 1, matchedUnits: 8, totalDomUnits: 8
+        } }
+      });
+      const interceptor = harness.interceptor();
+      interceptor.setupEventHandlers();
+      interceptor.applyDualSubtitleEnabled(false);
+      harness.capture({ videoId: 'episode-A', language: 'zh-Hant', text: 'primary' });
+      interceptor.applyConfiguredSecondaryLanguage('auto');
+      interceptor.applyDualSubtitleEnabled(true);
+      interceptor.isActive = true;
+      interceptor.sleep = async () => {};
+      harness.setPlaybackResult('current-language', { ok: true, value: {
+        variant: 'current-language', language: { code: 'zh-Hant', trackId: 'zh-track' }
+      } });
+      harness.setPlaybackResult('original-language', { ok: true, value: { variant: 'original-language', originalLanguage: {
+        status: 'resolved', reason: 'native-audio-language', baseLanguage: 'en', languages: ['en']
+      } } });
+      const switchCount = () => harness.playbackCalls().filter(call => call.variant === 'switch-track').length;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        assert.equal((await interceptor.ensureSecondaryLanguageAvailableOnce(`attempt-${attempt}`, {
+          retryAuto: true, timeoutMs: 1
+        })).success, false);
+      }
+      const previousSwitches = switchCount();
+
+      harness.capture({
+        videoId: needsDomMatch ? 'episode-B' : 'episode-A', language: 'en', text: 'Late secondary cue', trackId: 'en-track'
+      });
+      await harness.poll();
+      await harness.poll();
+      await harness.settleRuntime();
+
+      assert.equal(harness.render().primaryText, 'primary');
+      assert.equal(harness.render().secondaryText, 'Late secondary cue');
+      assert.equal(harness.runtimePublications.at(-1)?.payload.snapshot.status, 'ready');
+      assert.equal(switchCount(), previousSwitches + (needsDomMatch ? 2 : 0));
+    });
+  }
+});
+
+test('secondary recovery does not lose an ambiguously attributed candidate captured during a raw pool read', async () => {
+  const harness = await createTTMLHarness({
+    realContextPoll: true, domSample: { text: 'Concurrent secondary cue', timestamp: 1 },
+    domMatchResult: { matched: true, result: {
+      cacheKey: 'en_episode-B_fixture_en-track', language: 'en', rawContent: 'Concurrent secondary cue',
+      requestInfo: createRequestInfo('episode-A', 'en'), score: 1, matchedUnits: 8, totalDomUnits: 8
+    } }
+  });
+  const interceptor = harness.interceptor();
+  interceptor.setupEventHandlers();
+  interceptor.applyDualSubtitleEnabled(false);
+  harness.capture({ videoId: 'episode-A', language: 'zh-Hant', text: 'primary' });
+  interceptor.applyDualSubtitleEnabled(true);
+  interceptor.isActive = true;
+  const ingress = interceptor.getTtmlAcquisitionIngress();
+  const readRawPool = ingress.readRawPool.bind(ingress);
+  ingress.readRawPool = async () => {
+    ingress.readRawPool = readRawPool;
+    const emptySnapshot = await readRawPool();
+    // request 時原生字幕可能已回到主要軌；只能依 TTML 語言喚醒，仍由 matcher 驗證歸屬。
+    harness.capture({ videoId: 'episode-B', language: 'en', text: 'Concurrent secondary cue', trackId: 'zh-track' });
+    return emptySnapshot;
+  };
+
+  assert.equal(await interceptor.trySecondaryDomRecovery('initial'), false);
+  await harness.poll();
+  assert.equal(harness.render().secondaryText, 'Concurrent secondary cue');
+});
+
 test('DOM recovery success returns the common success result and a third auto attempt stays ready across later polls', async () => {
   for (const mode of ['auto', 'en']) {
     const requestInfo = createRequestInfo('episode-A', 'en');
@@ -1975,8 +2330,8 @@ test('standalone DOM recovery holds the shared native sequence through its wait 
   let finish;
   let started;
   const waiting = new Promise(resolve => { started = resolve; });
-  interceptor.sleep = async ms => {
-    if (ms !== 1200) return;
+  interceptor.sleep = async () => {
+    if (finish) return;
     started();
     await new Promise(resolve => { finish = resolve; });
   };
@@ -2786,7 +3141,7 @@ test('secondary DOM recovery matches and promotes the effective language while c
   assert.equal(harness.readiness().secondary.language, 'da');
   assert.equal(harness.render().secondaryText, 'Danish secondary');
   const started = interceptor.debugEvents.find(event => event.type === 'SECONDARY_DOM_RECOVERY_STARTED');
-  assert.equal(started.cooldownKey, 'episode-A|1|da');
+  assert.deepEqual(JSON.parse(started.cooldownKey), ['episode-A', 'watch-episode-A', 1, 'da', 'da-track']);
   assert.equal(started.secondaryLanguage, 'da');
   assert.equal(interceptor.getStatus().configuredSecondaryLanguage, 'auto');
   assert.equal(harness.playbackCalls().some(call => call.variant === 'original-language' || call.payload?.languageCode === 'auto'), false);

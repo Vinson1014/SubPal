@@ -895,26 +895,25 @@
       // 攔截Fetch
       this.originalFetch = window.fetch;
       window.fetch = function(...args) {
-        const [url] = args;
-        if (typeof url === 'string') {
+        const [input] = args;
+        let url = input;
+        if (typeof Request === 'function' && input instanceof Request) url = input.url;
+        if (input instanceof URL) url = input.href;
+        if (!self.isCdnRequestCandidate(url)) return self.originalFetch.apply(this, args);
 
-          if (self.isCdnRequestCandidate(url)) {
-            // debugLog('識別為 Netflix CDN candidate:', url);
-            const requestInfo = self.createSubtitleRequestInfo({
-              url,
-              pageUrl: location.href,
-              source: 'fetch'
-            });
-            self.recordDebugEvent('CDN_REQUEST_CANDIDATE',
-              self.createNetworkDebugPayload(requestInfo, {
-                classification: 'oca-cdn-candidate'
-              }));
-            const fetchPromise = self.originalFetch.apply(this, args);
-            self.handleFetchRequest(fetchPromise, requestInfo);
-            return fetchPromise;
-          }
-        }
-        return self.originalFetch.apply(this, args);
+        const requestInfo = self.createSubtitleRequestInfo({
+          url,
+          pageUrl: location.href,
+          source: 'fetch'
+        });
+        self.recordDebugEvent('CDN_REQUEST_CANDIDATE',
+          self.createNetworkDebugPayload(requestInfo, {
+            classification: 'oca-cdn-candidate'
+          }));
+        // URL 正規化只用於觀察；原始 Request、init 與 Promise 原樣交回 Netflix。
+        const fetchPromise = self.originalFetch.apply(this, args);
+        self.handleFetchRequest(fetchPromise, requestInfo);
+        return fetchPromise;
       };
 
       debugLog('字幕攔截器啟動成功');
@@ -1339,8 +1338,10 @@
       const urlObj = new URL(url);
       const params = new URLSearchParams(urlObj.search);
 
-      // 格式: {language}_{videoID}_{其他參數}
-      const cacheKey = `${language}_${videoId}_${params.get('o')}_${params.get('v')}_${params.get('e')}`;
+      // t 用來區分字幕包，與目前播放的 trackId 無關。
+      const packageId = params.get('t');
+      const suffix = packageId ? `_t=${encodeURIComponent(packageId)}` : '';
+      const cacheKey = `${language}_${videoId}_${params.get('o')}_${params.get('v')}_${params.get('e')}${suffix}`;
       debugLog('生成緩存鍵:', cacheKey);
       return cacheKey;
     }

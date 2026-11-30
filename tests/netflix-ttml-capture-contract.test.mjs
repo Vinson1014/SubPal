@@ -48,6 +48,19 @@ function createPageRawHarness() {
   let content = '<tt xmlns="http://www.w3.org/ns/ttml" xml:lang="zh-Hant"><body><p begin="0s">fixture</p></body></tt>';
   const location = { href: 'https://www.netflix.com/watch/81234567', origin: 'https://www.netflix.com' };
   const history = { pushState() {}, replaceState() {} };
+  class TestXHR {
+    status = 200;
+    responseType = 'arraybuffer';
+    listeners = new Map();
+
+    open() {}
+    addEventListener(type, listener) { this.listeners.set(type, listener); }
+    getResponseHeader(name) { return name === 'content-type' ? 'application/octet-stream' : null; }
+    send() {
+      this.response = new TextEncoder().encode(content).buffer;
+      this.listeners.get('load')?.();
+    }
+  }
   const window = {
     location,
     history,
@@ -78,8 +91,9 @@ function createPageRawHarness() {
     location,
     history,
     document: { addEventListener() {}, removeEventListener() {} },
-    XMLHttpRequest: class XMLHttpRequest { open() {} send() {} },
+    XMLHttpRequest: TestXHR,
     CustomEvent: class CustomEvent { constructor(type, options = {}) { this.type = type; this.detail = options.detail; } },
+    Request,
     TextDecoder,
     URL,
     URLSearchParams,
@@ -96,8 +110,16 @@ function createPageRawHarness() {
   return {
     window,
     advance(milliseconds) { now += milliseconds; },
-    async capture(index) {
-      await window.fetch(`https://oca.nflxvideo.net/subtitles?o=${String(index).padStart(2, '0')}&v=track&e=entry`);
+    setCue(text) {
+      content = `<tt xmlns="http://www.w3.org/ns/ttml" xml:lang="zh-Hant"><body><p begin="0s">${text}</p></body></tt>`;
+    },
+    captureXHR(url) {
+      const request = new TestXHR();
+      request.open('GET', url);
+      request.send();
+    },
+    async capture(index, input = `https://oca.nflxvideo.net/subtitles?o=${String(index).padStart(2, '0')}&v=track&e=entry`) {
+      await window.fetch(input);
       for (let turn = 0; turn < 16; turn += 1) await Promise.resolve();
     },
     async typed(variant) {
@@ -122,6 +144,40 @@ function createPageRawHarness() {
     snapshot() { return window.subpalPageScript.getDebugSnapshot(); }
   };
 }
+
+test('fetch accepts Request and URL inputs and keeps distinct TTML package identifiers', async () => {
+  const page = createPageRawHarness();
+  const url = 'https://oca.nflxvideo.net/subtitles?o=00&v=track&e=entry';
+  const capturedPackages = [];
+  page.window.addEventListener(TTML_ACQUISITION_CAPTURED_EVENT, event => {
+    capturedPackages.push(event.detail.evidence.cacheKey);
+  });
+  page.setCue('Full subtitle line');
+  await page.capture(0, new Request(`${url}&t=full`));
+  page.setCue('Caption subtitle line');
+  await page.capture(0, new URL(`${url}&t=cc`));
+  page.setCue('Full subtitle line');
+  await page.capture(0, `${url}&t=full&noise=1`);
+
+  const { entries } = (await page.typed('raw-pool')).value;
+  assert.equal(Object.keys(entries).length, 2);
+  assert.equal(capturedPackages.length, 3);
+  assert.equal(capturedPackages[0], capturedPackages[2]);
+  assert.notEqual(capturedPackages[0], capturedPackages[1]);
+  assert.match(entries[capturedPackages[0]].rawContent, /Full subtitle line/);
+  assert.match(entries[capturedPackages[1]].rawContent, /Caption subtitle line/);
+});
+
+test('XHR TTML in an octet-stream response is available in the raw pool', async () => {
+  const page = createPageRawHarness();
+  page.captureXHR('https://oca.nflxvideo.net/subtitles?o=01&v=track&e=entry');
+
+  const { entries } = (await page.typed('raw-pool')).value;
+  const [entry] = Object.values(entries);
+  assert.equal(Object.keys(entries).length, 1);
+  assert.equal(entry.requestInfo.source, 'xhr');
+  assert.match(entry.rawContent, /fixture/);
+});
 
 test('Given raw TTML arrives before owner binding When the page pool is later scanned Then it remains recoverable, while age alone never evicts below capacity', async () => {
   const capability = await loadIngress();

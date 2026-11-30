@@ -21,6 +21,11 @@ import { normalizeLastManualSecondaryLanguage } from '../../shared/secondary-lan
 // 同頁重建攔截器仍共用遞增發布序號；isolated owner 不會隨 UI／模式重建。
 let secondaryRuntimeStatusSequence = 0;
 
+const NATIVE_SUBTITLE_TEXT_SELECTOR = '.player-timedtext-text-container';
+const SECONDARY_DOM_SAMPLE_INTERVAL_MS = 250;
+const SECONDARY_DOM_SAMPLE_WINDOW_MS = 3000;
+const SECONDARY_DOM_COOLDOWN_MS = 60000;
+
 class SubtitleInterceptor {
   constructor() {
     this.isActive = false;
@@ -115,9 +120,12 @@ class SubtitleInterceptor {
     // Secondary acquisition in-flight tracking（idempotent 用）
     this._secondaryAcquisitionInFlight = null;
 
-    // Secondary DOM recovery cooldown（per videoId|epoch|effectiveSecondaryLanguage）
+    // Secondary DOM recovery cooldown（per playback context + selected track）
     this._secondaryRecoveryCooldown = new Map();
     this._secondaryRecoveryLastResult = null;
+    this._secondaryDomRetry = null;
+    this._secondaryRawCaptureSequence = 0;
+    this._manualSecondaryTrackListRetry = null;
 
     // Secondary DOM recovery in-flight flag（idempotent 用）
     this._secondaryRecoveryInFlight = false;
@@ -167,6 +175,8 @@ class SubtitleInterceptor {
     this._secondaryAcquisitionInFlight = null;
     this._secondaryRecoveryCooldown.clear();
     this._secondaryRecoveryLastResult = null;
+    this._secondaryDomRetry = null;
+    this._manualSecondaryTrackListRetry = null;
     // 換 context 只撤銷舊等待，不清主要字幕資料；否則舊 primary wait 會卡住共用切軌序列。
     this.clearAcquisitionWaiters('stale-secondary-context');
     // 手動語言也需清除舊影片 identity，但不改使用者設定。
@@ -239,7 +249,7 @@ class SubtitleInterceptor {
     const work = { role, context: Object.freeze({ videoId: context.videoId, sessionId: context.sessionId, epoch: context.epoch }),
       generation: this._nativeWorkGeneration, secondaryWork,
       language: this.effectiveSecondaryLanguage, selectedTrack: this.selectedSecondaryTrack,
-      startTrack: null, ownedTarget: null, cancelled: false };
+      startTrack: null, ownedTarget: null, subtitleBeforeSwitch: null, cancelled: false };
     const run = this._nativeTrackQueue.then(async () => {
       if (!this.isNativeWorkCurrent(work)) return { success: false, ready: false, reason: 'stale-native-work' };
       try {
@@ -271,6 +281,10 @@ class SubtitleInterceptor {
       this.recordDebugEvent('NATIVE_TRACK_OWNERSHIP_LOST', { role: work.role });
       return stale();
     }
+    const subtitleNode = work.role === 'secondary' && !restoring ? document.querySelector(NATIVE_SUBTITLE_TEXT_SELECTOR) : null;
+    const subtitleBeforeSwitch = subtitleNode ? {
+      node: subtitleNode, firstChild: subtitleNode.firstChild, text: subtitleNode.textContent?.trim()
+    } : null;
     const result = await this.performPlayback(variant, payload, work.context);
     if (result?.ok) {
       const target = result.value.language;
@@ -284,6 +298,10 @@ class SubtitleInterceptor {
         work.cancelled = true;
         this.recordDebugEvent('NATIVE_TRACK_OWNERSHIP_LOST', { role: work.role, reason: 'setter-target-mismatch' });
         return stale();
+      }
+      // setter 確認目標軌不代表 Netflix 已替換螢幕上的上一軌字幕。
+      if (work.role === 'secondary' && !restoring && !this.sameNetflixTrack(current.value.language, target)) {
+        work.subtitleBeforeSwitch = subtitleBeforeSwitch;
       }
       work.ownedTarget = Object.freeze({ ...target });
     }
@@ -542,6 +560,8 @@ class SubtitleInterceptor {
     this._secondaryTrackSelectionInFlight = null;
     this._secondaryRecoveryCooldown.clear();
     this._secondaryRecoveryLastResult = null;
+    this._secondaryDomRetry = null;
+    this._manualSecondaryTrackListRetry = null;
     this.clearAcquisitionWaiters('interceptor-stopped');
     this.setEffectiveSecondaryLanguage(null, { status: 'unavailable', reason: 'interceptor-stopped' });
     this.disposeInternalEventHandlers();
@@ -772,8 +792,8 @@ class SubtitleInterceptor {
   /**
    * 檢查已緩存的 TTML 數據 - 增加 videoID 驗證
    */
-  async checkExistingCache(isCurrent = () => true) {
-    const rawPoolResult = await this.getTtmlAcquisitionIngress().readRawPool();
+  async checkExistingCache(isCurrent = () => true, rawPoolSnapshot = null) {
+    const rawPoolResult = rawPoolSnapshot || await this.getTtmlAcquisitionIngress().readRawPool();
     if (!isCurrent()) return new Map();
     if (rawPoolResult?.ok) {
       const existingTTMLs = rawPoolResult.value.entries;
@@ -1368,7 +1388,8 @@ class SubtitleInterceptor {
     const work = this.captureSecondaryWork(true);
     const cached = this._secondaryTrackSelection;
     if (cached?.languageCode === languageCode && cached.context.videoId === context.videoId &&
-      cached.context.sessionId === context.sessionId && cached.context.epoch === context.epoch) return cached;
+        cached.context.sessionId === context.sessionId && cached.context.epoch === context.epoch &&
+        (context.trackListRevision == null || cached.context.trackListRevision === context.trackListRevision)) return cached;
     const pending = this._secondaryTrackSelectionInFlight;
     if (pending && pending.languageCode === languageCode && pending.work.generation === work.generation &&
         pending.work.targetGeneration === work.targetGeneration && this.isSecondaryWorkCurrent(pending.work)) {
@@ -1385,16 +1406,29 @@ class SubtitleInterceptor {
   }
 
   async selectSecondaryTrackForWork(languageCode, context, work) {
-    const tracks = await this.getAvailableNetflixLanguages();
+    const trackList = await this.readAvailableNetflixLanguages();
     const current = this.getCurrentPlaybackContext();
     if (!this.isSecondaryWorkCurrent(work) || current.videoId !== context.videoId || current.sessionId !== context.sessionId || current.epoch !== context.epoch ||
       this.effectiveSecondaryLanguage !== languageCode) {
       return { status: 'unavailable', track: null, candidates: [], reason: 'stale-secondary-selection' };
     }
+    if (!trackList?.ok || !Array.isArray(trackList.value.languages)) {
+      const failure = { status: 'unavailable', track: null, candidates: [], reason: 'subtitle-track-list-unavailable' };
+      const pending = this._manualSecondaryTrackListRetry;
+      if (this.configuredSecondaryLanguage === 'auto') {
+        this.secondaryResolution = { status: failure.status, reason: failure.reason, failureKind: 'acquisition-failed' };
+      } else if (trackList?.error?.retryable &&
+          (!pending || !this.isSecondaryWorkCurrent(pending.work))) {
+        // transport 失敗不是「沒有合格軌」，不寫入選軌快取。手動模式由既有 poll 補讀一次。
+        this._manualSecondaryTrackListRetry = { work, revision: current.trackListRevision, used: false };
+      }
+      return failure;
+    }
+    this._manualSecondaryTrackListRetry = null;
     const original = this._originalLanguageResolution?.result;
     const targetLanguages = this.configuredSecondaryLanguage === 'auto' && original?.status === 'resolved' ?
       original.languages : [languageCode];
-    const selection = { ...selectSecondaryTrack(targetLanguages, tracks), languageCode, context };
+    const selection = { ...selectSecondaryTrack(targetLanguages, trackList.value.languages), languageCode, context };
     if (this.configuredSecondaryLanguage === 'auto' && selection.track) {
       // 使用實際字幕語言，而非 native audio 的標籤，讓 cache／render 與 selected identity 一致。
       this.setEffectiveSecondaryLanguage(selection.track.code, this.secondaryResolution);
@@ -1449,9 +1483,9 @@ class SubtitleInterceptor {
     return normalized;
   }
 
-  async tryLoadLanguageFromCaches(languageCode, role, reason, isCurrent = () => true) {
+  async tryLoadLanguageFromCaches(languageCode, role, reason, isCurrent = () => true, rawPoolSnapshot = null) {
     if (role === 'secondary') languageCode = this.effectiveSecondaryLanguage;
-    await this.checkExistingCache(isCurrent);
+    await this.checkExistingCache(isCurrent, rawPoolSnapshot);
     if (!isCurrent()) return false;
     await this.loadLanguageDataFromCache(languageCode, role);
     if (!isCurrent()) return false;
@@ -1503,6 +1537,16 @@ class SubtitleInterceptor {
       this._secondaryTrackSelection = null;
     }
     if (record.promise) return record.promise;
+    const currentResolution = this._originalLanguageResolution;
+    if (record.result && !record.result.success && currentResolution &&
+        this.isOriginalLanguageResolutionCurrent(currentResolution) &&
+        this.isLanguageSlotReady(this.effectiveSecondaryLanguage, 'secondary')) {
+      // 訊號可能在前一次取得結束後才抵達；已通過 slot 驗證就不再沿用舊負結果。
+      record.result = this.setLanguageAcquisitionResult('secondary', {
+        success: true, languageCode: this.effectiveSecondaryLanguage, source: 'already-ready', reason
+      });
+      return record.result;
+    }
     // 一般 cache reload 不重試；只有既有 context poll 可以消耗下一次額度。
     if (record.result && (record.result.success || !options.retryAuto || record.attempts >= 3)) {
       const resolution = this._originalLanguageResolution;
@@ -1734,7 +1778,11 @@ class SubtitleInterceptor {
         return { success: true, reason: 'same-primary-track', source: 'suppressed' };
       }
       const isSelectedCurrent = () => isCurrent() && this.selectedSecondaryTrack === selected;
-      const cached = await this.tryLoadLanguageFromCaches(selected.code, 'secondary', 'selected-track-cache', isSelectedCurrent);
+      const rawPoolSnapshot = await this.getTtmlAcquisitionIngress().readRawPool();
+      if (!isSelectedCurrent()) return { success: false, reason: 'stale-secondary-acquisition' };
+      const cached = await this.tryLoadLanguageFromCaches(
+        selected.code, 'secondary', 'selected-track-cache', isSelectedCurrent, rawPoolSnapshot
+      );
       if (!isSelectedCurrent()) return { success: false, reason: 'stale-secondary-acquisition' };
       if (cached) {
         if (selected.degraded) this.recordDebugEvent('SECONDARY_TRACK_DEGRADED', selected);
@@ -1748,10 +1796,18 @@ class SubtitleInterceptor {
           success: false, languageCode, reason: 'deferred-primary-not-ready'
         });
       }
-      // 目前已在目標軌時，先切到另一個合格軌再切回，沿用既有 TTML 攔截管線。
+      // 池裡已有候選時，Netflix 可能只更新原生字幕而不重發請求。
+      const hasRawCandidate = this.isPrimarySlotLockedToCurrentVideo() &&
+        this.hasRawTTMLCandidate(rawPoolSnapshot, selected.code);
       const current = await this.getCurrentNetflixLanguage();
-      if (!isCurrent()) return { success: false, reason: 'stale-secondary-acquisition' };
-      if (current?.trackId !== null && current?.trackId !== undefined && current.trackId === selected.trackId) {
+      if (!isSelectedCurrent()) return { success: false, reason: 'stale-secondary-acquisition' };
+      const alreadyOnCandidateTrack = hasRawCandidate && this.sameNetflixTrack(current, selected);
+      if (alreadyOnCandidateTrack && !nativeWork.startTrack) {
+        // 已在目標軌時不呼叫 setter，但仍須記住起始軌，避免採樣前覆蓋使用者的新選擇。
+        nativeWork.startTrack = Object.freeze({ ...current });
+      }
+      // 池內沒有可比對的資料時，才嘗試切離已在播放的目標軌來觸發攔截。
+      if (!hasRawCandidate && current?.trackId !== null && current?.trackId !== undefined && current.trackId === selected.trackId) {
         const alternate = (await this.getAvailableNetflixLanguages()).find(track => track.trackId !== null &&
           track.trackId !== selected.trackId && !track.isNoneTrack && !track.isForcedNarrative);
         if (alternate && isCurrent()) {
@@ -1760,18 +1816,20 @@ class SubtitleInterceptor {
       }
       if (!isCurrent()) return { success: false, reason: 'stale-secondary-acquisition' };
       const wait = this.waitForInterception(selected.code, options.timeoutMs || 10000, selected.trackId, 'secondary');
-      const result = selected.trackId !== null && selected.trackId !== undefined && index === 0 ?
-        await this.switchOwnedNetflixTrack(nativeWork, 'switch-track', { trackId: selected.trackId }) :
-        await this.switchOwnedNetflixTrack(nativeWork, 'switch-secondary-language', { languageCode: selected.code, excludedTrackIds: [...excludedTrackIds] });
-      if (!isCurrent()) {
-        this.clearAcquisitionWaiters('stale-secondary-acquisition', 'secondary');
-        return { success: false, reason: 'stale-secondary-acquisition' };
-      }
-      if (!result?.ok || (selected.trackId !== null && selected.trackId !== undefined &&
-        result.value.language?.trackId !== selected.trackId)) {
-        this.clearAcquisitionWaiters('secondary-track-switch-failed', 'secondary');
-        await wait;
-      } else {
+      try {
+        if (!alreadyOnCandidateTrack) {
+          const result = selected.trackId !== null && selected.trackId !== undefined && index === 0 ?
+            await this.switchOwnedNetflixTrack(nativeWork, 'switch-track', { trackId: selected.trackId }) :
+            await this.switchOwnedNetflixTrack(nativeWork, 'switch-secondary-language', { languageCode: selected.code, excludedTrackIds: [...excludedTrackIds] });
+          if (!isSelectedCurrent()) return { success: false, reason: 'stale-secondary-acquisition' };
+          if (!result?.ok || !this.sameNetflixTrack(result.value.language, selected)) continue;
+        }
+        if (hasRawCandidate && await this.trySecondaryDomRecovery('cached-ttml', { nativeWork, hasRawCandidate })) {
+          if (!isSelectedCurrent()) return { success: false, reason: 'stale-secondary-acquisition' };
+          if (selected.degraded) this.recordDebugEvent('SECONDARY_TRACK_DEGRADED', selected);
+          return this.lastAcquisitionResults.secondary;
+        }
+        if (!isSelectedCurrent()) return { success: false, reason: 'stale-secondary-acquisition' };
         await wait;
         const loaded = isSelectedCurrent() && await this.tryLoadLanguageFromCaches(selected.code, 'secondary', 'selected-track-switch', isSelectedCurrent);
         if (!isSelectedCurrent()) return { success: false, reason: 'stale-secondary-acquisition' };
@@ -1781,8 +1839,10 @@ class SubtitleInterceptor {
             success: true, languageCode: selected.code, source: 'track-switch', selectedTrack: selected
           });
         }
+      } finally {
+        this.clearAcquisitionWaiters('secondary-track-attempt-finished', 'secondary');
+        if (selected.trackId !== null && selected.trackId !== undefined) excludedTrackIds.push(selected.trackId);
       }
-      if (selected.trackId !== null && selected.trackId !== undefined) excludedTrackIds.push(selected.trackId);
     }
     if (!isCurrent()) return { success: false, reason: 'stale-secondary-acquisition' };
     return this.setLanguageAcquisitionResult('secondary', {
@@ -1904,15 +1964,19 @@ class SubtitleInterceptor {
     return result.value.language || null;
   }
 
-  async getAvailableNetflixLanguages() {
+  async readAvailableNetflixLanguages() {
     const result = await this.performPlayback('available-languages', {});
     if (!result?.ok) {
       this.recordDebugEvent('LANGUAGE_ACQUISITION_AVAILABLE_LANGUAGES_FAILED', {
         error: this.getPlaybackFailureCode(result, 'available-languages-unavailable')
       });
-      return [];
     }
-    return Array.isArray(result.value.languages) ? result.value.languages : [];
+    return result;
+  }
+
+  async getAvailableNetflixLanguages() {
+    const result = await this.readAvailableNetflixLanguages();
+    return result?.ok && Array.isArray(result.value.languages) ? result.value.languages : [];
   }
 
   /**
@@ -2045,9 +2109,16 @@ class SubtitleInterceptor {
       });
       return false;
     }
-    return Object.values(result.value.entries).some(data =>
-      this.matchesLanguageForAcquisition(data?.language, languageCode)
-    );
+    return this.hasRawTTMLCandidate(result, languageCode);
+  }
+
+  hasRawTTMLCandidate(result, languageCode) {
+    if (!result?.ok) return false;
+    return Object.values(result.value.entries).some(data => {
+      const sessionId = data?.requestInfo?.sessionIdAtRequest || data?.requestInfo?.playbackSnapshot?.sessionId;
+      return (!sessionId || (typeof sessionId === 'string' && sessionId.startsWith('watch-'))) &&
+        this.matchesLanguageForAcquisition(data?.language, languageCode);
+    });
   }
 
   findAlternateLanguage(targetLanguage, availableLanguages, preferredLanguage = null) {
@@ -4034,6 +4105,53 @@ class SubtitleInterceptor {
     }
   }
 
+  deferSecondaryDomRecovery(retryAt, waitingForRaw = false) {
+    const pending = this._secondaryDomRetry;
+    if (this.isSecondaryDomRetryCurrent(pending)) {
+      if (!pending.used) {
+        pending.retryAt = retryAt;
+        pending.waitingForRaw = waitingForRaw;
+      }
+      return;
+    }
+    this._secondaryDomRetry = {
+      work: this.captureSecondaryWork(true), revision: this.getCurrentPlaybackContext().trackListRevision,
+      retryAt, waitingForRaw, waitingForTrackList: false, used: false, running: false
+    };
+  }
+
+  isSecondaryDomRetryCurrent(pending) {
+    if (!pending || pending !== this._secondaryDomRetry || !this.isSecondaryWorkCurrent(pending.work)) return false;
+    const revision = this.getCurrentPlaybackContext().trackListRevision;
+    return revision == null || pending.revision === revision;
+  }
+
+  async retryDeferredSecondaryDomRecovery() {
+    const pending = this._secondaryDomRetry;
+    if (!this.isSecondaryDomRetryCurrent(pending) ||
+        this.isLanguageSlotReady(this.effectiveSecondaryLanguage, 'secondary') || this.isSecondarySuppressed()) return false;
+    if (pending.running) return true;
+    if (pending.used || pending.waitingForRaw ||
+        (pending.waitingForTrackList && !this._secondaryTrackSelection?.track)) return false;
+    // primary ready 但還未鎖定時，DOM 復原不能接管，不阻擋一般快取／取得路徑。
+    if (!this.isPrimarySlotLockedToCurrentVideo() || this.domOverlapMatcher?.isWatching()) return false;
+    // 等待沒有切軌，也不消耗 auto 的一般取得額度。
+    if (Date.now() < pending.retryAt || this._secondaryAcquisitionInFlight || this._secondaryRecoveryInFlight ||
+        this._autoSecondaryRetry?.promise || document.querySelector('video')?.paused) return true;
+
+    pending.running = true;
+    try {
+      if (await this.trySecondaryDomRecovery('deferred-context-poll', { deferredRetry: pending }) &&
+          this.isSecondaryDomRetryCurrent(pending)) {
+        const autoRetry = this._autoSecondaryRetry;
+        if (autoRetry && !autoRetry.promise) autoRetry.result = this.lastAcquisitionResults.secondary;
+      }
+    } finally {
+      pending.running = false;
+    }
+    return this.isSecondaryDomRetryCurrent(pending) && !pending.waitingForRaw && !pending.waitingForTrackList;
+  }
+
   /**
    * 次要語言 DOM recovery（fallback-only）。
    * 當 secondary acquisition 因 polluted request evidence 失敗時，
@@ -4043,7 +4161,7 @@ class SubtitleInterceptor {
    * 設計原則：
    * - 僅在 primary slot ready/locked、context ready、secondary slot 缺失時觸發
    * - 不強制顯示 Netflix 原生字幕（DOM sample 在 hide CSS 下可能不可取得）
-   * - 含 per context (videoId|epoch|language) cooldown，避免重複切換
+   * - 依播放情境與選定軌冷卻，避免重複切換而不影響同語言的其他軌
    * - 還原 starting track（若此 recovery 有切換 track）
    *
    * @param {string} reason - 觸發原因（用於 debug event）
@@ -4052,15 +4170,23 @@ class SubtitleInterceptor {
    */
   async trySecondaryDomRecovery(reason, options = {}) {
     if (!this.dualSubtitleEnabled || !this.effectiveSecondaryLanguage || this._stopped) return false;
+    const pending = options.deferredRetry;
     if (!options.nativeWork) {
       const selection = await this.prepareSecondaryTrack();
-      if (!selection.track) return false;
+      if (pending && !this.isSecondaryDomRetryCurrent(pending)) return false;
+      if (!selection.track) {
+        // 軌清單的失敗交給一般取得重試；DOM poll 不反覆讀取不可用的清單。
+        if (pending) pending.waitingForTrackList = true;
+        return false;
+      }
+      if (pending) pending.waitingForTrackList = false;
       const result = await this.runNativeTrackWork('secondary', nativeWork =>
         this.trySecondaryDomRecovery(reason, { ...options, nativeWork }));
       return result === true;
     }
     const nativeWork = options.nativeWork;
-    const isCurrent = () => this.isNativeWorkCurrent(nativeWork);
+    const isCurrent = () => this.isNativeWorkCurrent(nativeWork) &&
+      (!pending || this.isSecondaryDomRetryCurrent(pending));
     if (!isCurrent()) return false;
     // Idempotent guard
     if (this._secondaryRecoveryInFlight) {
@@ -4112,19 +4238,6 @@ class SubtitleInterceptor {
       return false;
     }
 
-    // Per-context cooldown guard
-    const cooldownKey = `${context.videoId}|${context.epoch || 'null'}|${this.effectiveSecondaryLanguage}`;
-    const cooldownTs = this._secondaryRecoveryCooldown?.get(cooldownKey);
-    if (cooldownTs && (Date.now() - cooldownTs) < 60000) {
-      this.recordDebugEvent('SECONDARY_DOM_RECOVERY_SKIPPED', {
-        reason,
-        detail: 'cooldown-active',
-        cooldownKey,
-        remainingMs: 60000 - (Date.now() - cooldownTs)
-      });
-      return false;
-    }
-
     // Recovery 也只可取得結構化選中的軌道，不可回到名稱／語言猜測。
     const selection = await this.prepareSecondaryTrack();
     if (!isCurrent()) return false;
@@ -4138,19 +4251,40 @@ class SubtitleInterceptor {
     }
     if (this.reevaluateSecondarySuppression()) return false;
 
+    const cooldownKey = JSON.stringify([context.videoId, context.sessionId, context.epoch, selected.code, selected.trackId ?? null]);
+    const cooldownTs = this._secondaryRecoveryCooldown.get(cooldownKey);
+    if (cooldownTs && (Date.now() - cooldownTs) < SECONDARY_DOM_COOLDOWN_MS) {
+      if (options.hasRawCandidate) this.deferSecondaryDomRecovery(cooldownTs + SECONDARY_DOM_COOLDOWN_MS);
+      this.recordDebugEvent('SECONDARY_DOM_RECOVERY_SKIPPED', {
+        reason,
+        detail: 'cooldown-active',
+        cooldownKey,
+        remainingMs: SECONDARY_DOM_COOLDOWN_MS - (Date.now() - cooldownTs)
+      });
+      return false;
+    }
+
     // Raw TTML pool must have at least one candidate matching effectiveSecondaryLanguage
-    const hasRaw = await this.hasRawTTMLCandidateForLanguage(this.effectiveSecondaryLanguage);
+    const captureSequence = this._secondaryRawCaptureSequence;
+    const hasRaw = options.hasRawCandidate || await this.hasRawTTMLCandidateForLanguage(selected.code);
     if (!isCurrent() || this.selectedSecondaryTrack !== selected) return false;
     if (!hasRaw) {
+      // pool 的空快照在傳回前，新的 physical capture 可能已到達。
+      this.deferSecondaryDomRecovery(0, captureSequence === this._secondaryRawCaptureSequence);
       this.recordDebugEvent('SECONDARY_DOM_RECOVERY_SKIPPED_NO_RAW_CANDIDATE', {
         reason,
         secondaryLanguage: this.effectiveSecondaryLanguage
       });
       return false;
     }
+    if (document.querySelector('video')?.paused) {
+      this.deferSecondaryDomRecovery(0);
+      return false;
+    }
 
     // DOM overlap matcher 不可在 primary watching 中（保守跳過）
     if (this.domOverlapMatcher?.isWatching()) {
+      this.deferSecondaryDomRecovery(0);
       this.recordDebugEvent('SECONDARY_DOM_RECOVERY_SKIPPED', {
         reason,
         detail: 'dom-overlap-matcher-busy'
@@ -4165,7 +4299,9 @@ class SubtitleInterceptor {
     // === Start recovery ===
     // 建構子已初始化 _secondaryRecoveryCooldown，此處直接使用
     // Set cooldown BEFORE attempting, to prevent repeated retry
-    this._secondaryRecoveryCooldown.set(cooldownKey, Date.now());
+    const recoveryStartedAt = Date.now();
+    this._secondaryRecoveryCooldown.set(cooldownKey, recoveryStartedAt);
+    if (pending) pending.used = true;
 
     this._secondaryRecoveryInFlight = true;
     this.recordDebugEvent('SECONDARY_DOM_RECOVERY_STARTED', {
@@ -4185,8 +4321,6 @@ class SubtitleInterceptor {
             await this.switchOwnedNetflixTrack(nativeWork, 'switch-track', { trackId: selected.trackId }) :
             await this.switchOwnedNetflixTrack(nativeWork, 'switch-secondary-language', { languageCode: selected.code, excludedTrackIds: [] });
           if (!result.ok) throw new Error(this.getPlaybackFailureCode(result, 'secondary-track-unavailable'));
-          // Wait briefly for Netflix DOM to update
-          await this.sleep(1200);
           if (!isCurrent() || this.selectedSecondaryTrack !== selected) return false;
         } catch (error) {
           if (!isCurrent()) return false;
@@ -4199,7 +4333,7 @@ class SubtitleInterceptor {
         }
       }
 
-      // Initialize matcher if needed (no startWatching — we do one-shot sampling)
+      // 不啟動 primary discovery 的 observer，僅在同一個切軌工作內短暫採樣。
       if (!this.domOverlapMatcher) {
         this.domOverlapMatcher = new DOMOverlapMatcher({
           debug: this.debug,
@@ -4207,9 +4341,39 @@ class SubtitleInterceptor {
         });
       }
 
-      // Collect DOM sample
-      const sample = this.domOverlapMatcher.collectDOMSample();
+      let sample = null;
+      let paused = false;
+      let previousSubtitle = nativeWork.subtitleBeforeSwitch;
+      const sampleDeadline = Date.now() + SECONDARY_DOM_SAMPLE_WINDOW_MS;
+      for (let elapsed = 0; elapsed <= SECONDARY_DOM_SAMPLE_WINDOW_MS; elapsed += SECONDARY_DOM_SAMPLE_INTERVAL_MS) {
+        if (elapsed > 0) await this.sleep(SECONDARY_DOM_SAMPLE_INTERVAL_MS);
+        if (!isCurrent()) return false;
+        if (this.isLanguageSlotReady(this.effectiveSecondaryLanguage, 'secondary')) {
+          this.setLanguageAcquisitionResult('secondary', {
+            success: true, languageCode: this.effectiveSecondaryLanguage, source: 'already-ready', reason
+          });
+          return true;
+        }
+        paused = document.querySelector('video')?.paused === true;
+        if (Date.now() > sampleDeadline) break;
+        if (previousSubtitle?.text) {
+          const currentNode = document.querySelector(NATIVE_SUBTITLE_TEXT_SELECTOR);
+          if (currentNode === previousSubtitle.node && currentNode.firstChild === previousSubtitle.firstChild &&
+              currentNode.textContent?.trim() === previousSubtitle.text) {
+            if (paused) break;
+            continue;
+          }
+          previousSubtitle = null;
+        }
+        sample = this.domOverlapMatcher.collectDOMSample();
+        if (sample || paused) break;
+      }
       if (!sample) {
+        if (paused) {
+          this._secondaryRecoveryCooldown.delete(cooldownKey);
+          if (pending) pending.used = false;
+        }
+        this.deferSecondaryDomRecovery(paused ? 0 : recoveryStartedAt + SECONDARY_DOM_COOLDOWN_MS);
         this.recordDebugEvent('SECONDARY_DOM_RECOVERY_FAILED', {
           reason: 'no-dom-sample',
           detail: 'DOM sample unavailable under existing hide CSS'
@@ -4218,8 +4382,18 @@ class SubtitleInterceptor {
         return false;
       }
 
-      // Run one-shot match for effectiveSecondaryLanguage
-      const matchResult = await this.domOverlapMatcher.runMatchOnce(this.effectiveSecondaryLanguage, {
+      const expectedTrack = nativeWork.ownedTarget || startTrack;
+      const verifyRecoveryTrack = async () => {
+        const result = await this.performPlayback('current-language', {}, nativeWork.context);
+        if (!isCurrent() || !result?.ok) return false;
+        if (this.sameNetflixTrack(result.value.language, expectedTrack)) return true;
+        // 已觀察到別條軌就永久放棄 ownership；使用者隨後切回目標軌也不能被 finally 蓋掉。
+        nativeWork.cancelled = true;
+        return false;
+      };
+      if (!await verifyRecoveryTrack()) return false;
+
+      const matchResult = await this.domOverlapMatcher.runMatchOnce(selected.code, {
         domSample: sample,
         source: 'secondary-dom-recovery'
       });
@@ -4238,6 +4412,9 @@ class SubtitleInterceptor {
         };
         return false;
       }
+
+      // 比對與載入候選可跨 await；如果使用者已經換軌，樣本不可再授權提升。
+      if (!await verifyRecoveryTrack()) return false;
 
       const match = matchResult.result;
       const parsedKey = this.parseCacheKey(match.cacheKey);
@@ -4398,6 +4575,13 @@ class SubtitleInterceptor {
     const rawMetadata = event.rawMetadata || event.metadata || requestInfo?.rawTtmlMetadata || null;
     const finish = (outcome) => {
       if (resolveWaiters) this.resolveAcquisitionWaiters(event);
+      // 此處只喚醒復原：request 時的原生軌可能已還原到 primary，不能拿它排除候選。
+      if (outcome.reason !== 'request-session-not-watch' && outcome.reason !== 'invalid-cache-key' &&
+          this.matchesLanguageForAcquisition(language, this.effectiveSecondaryLanguage)) {
+        this._secondaryRawCaptureSequence += 1;
+        const pending = this._secondaryDomRetry;
+        if (pending?.waitingForRaw && this.isSecondaryDomRetryCurrent(pending)) pending.waitingForRaw = false;
+      }
       return outcome;
     };
     
@@ -4864,11 +5048,22 @@ class SubtitleInterceptor {
     // CHANGED 在 context 沒變時不發事件；有限 retry 必須接真正的 3 秒 poll。
     this._internalEventDisposers.push(registerInternalEventHandler('PLAYBACK_CONTEXT_POLLED', async () => {
       void this.publishSecondaryRuntimeStatus();
-      if (!this.isActive || !this.dualSubtitleEnabled || this.configuredSecondaryLanguage !== 'auto') return;
+      if (!this.isActive || !this.dualSubtitleEnabled) return;
       try {
-        await this.ensureSecondaryLanguageAvailableOnce('context-poll', { retryAuto: true });
+        if (await this.retryDeferredSecondaryDomRecovery()) return;
+        if (this.configuredSecondaryLanguage === 'auto') {
+          await this.ensureSecondaryLanguageAvailableOnce('context-poll', { retryAuto: true });
+        } else {
+          const pending = this._manualSecondaryTrackListRetry;
+          if (!pending || !this.isSecondaryWorkCurrent(pending.work) || document.querySelector('video')?.paused) return;
+          const revision = this.getCurrentPlaybackContext().trackListRevision;
+          if (pending.used && (revision == null || pending.revision === revision)) return;
+          pending.revision = revision ?? pending.revision;
+          pending.used = true;
+          await this.ensureSecondaryLanguageAvailableOnce('track-list-retry');
+        }
       } catch (error) {
-        this.recordDebugEvent('AUTO_SECONDARY_POLL_FAILED', { error: error.message });
+        this.recordDebugEvent('SECONDARY_POLL_FAILED', { error: error.message });
       }
     }));
 
