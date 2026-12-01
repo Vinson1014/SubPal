@@ -132,6 +132,15 @@ class SubtitleInterceptor {
 
     // Sticky flag：SubPal 是否曾成功顯示過字幕（用於控制原生字幕隱藏時機）
     this._hasSubpalEverShownSubtitle = false;
+
+    // 換集量測（只記錄時間與計數，不含字幕內容）
+    this._attributedPromotionKeys = new Set();
+    this.transitionMetrics = {
+      transition: null,
+      switchTrackTimeoutCount: 0,
+      blockedWrongViewablePromotionCount: 0,
+      attributedPromotionCount: 0
+    };
   }
 
   recordDebugEvent(type, data = {}) {
@@ -145,6 +154,49 @@ class SubtitleInterceptor {
     if (this.debugEvents.length > this.maxDebugEvents) {
       this.debugEvents.splice(0, this.debugEvents.length - this.maxDebugEvents);
     }
+  }
+
+  beginTransitionMetrics(videoId) {
+    const existing = this.transitionMetrics.transition;
+    // 同一個目標集可能收到重複的 VIDEO_ID_CHANGED（history + player 確認）；
+    // 不可因此抹掉已記錄的就緒時間。
+    if (existing && videoId && String(existing.videoId) === String(videoId)) return;
+    this._attributedPromotionKeys.clear();
+    this.transitionMetrics.transition = {
+      videoId: videoId || null,
+      startedAt: Date.now(),
+      primaryReadyAt: null,
+      secondaryReadyAt: null
+    };
+  }
+
+  noteSlotReady(role) {
+    const transition = this.transitionMetrics.transition;
+    if (!transition || !transition.videoId) return;
+    const context = this.getCurrentPlaybackContext();
+    if (!context.videoId || String(context.videoId) !== String(transition.videoId)) return;
+    if (role === 'primary' && transition.primaryReadyAt === null) transition.primaryReadyAt = Date.now();
+    if (role === 'secondary' && transition.secondaryReadyAt === null) transition.secondaryReadyAt = Date.now();
+  }
+
+  noteAttributedPromotion(role, cacheKey, requestInfo) {
+    const attribution = this.getRequestAttribution(requestInfo);
+    if (!attribution) return;
+    const key = `${role}:${cacheKey || ''}:${attribution.viewableId}`;
+    if (this._attributedPromotionKeys.has(key)) return;
+    this._attributedPromotionKeys.add(key);
+    this.transitionMetrics.attributedPromotionCount += 1;
+  }
+
+  getTransitionMetrics() {
+    const transition = this.transitionMetrics.transition;
+    return {
+      ...this.transitionMetrics,
+      timeToPrimaryAfterTransitionMs: transition?.primaryReadyAt !== null && transition?.primaryReadyAt !== undefined ?
+        transition.primaryReadyAt - transition.startedAt : null,
+      timeToSecondaryAfterTransitionMs: transition?.secondaryReadyAt !== null && transition?.secondaryReadyAt !== undefined ?
+        transition.secondaryReadyAt - transition.startedAt : null
+    };
   }
 
   // 設定套用與 runtime 推導分開；只有 setLanguages 會要求持久化設定。
@@ -978,6 +1030,8 @@ class SubtitleInterceptor {
           // attribution 診斷欄位
           attributionReason: requestInfo.attributionReason || null,
           attributedVideoId: requestInfo.attributedVideoId || null,
+          attributedViewableId: requestInfo.attributedViewableId || null,
+          attributionSource: requestInfo.attributionSource || null,
           overlapScore: requestInfo.overlapScore || null
         }
       };
@@ -1270,19 +1324,23 @@ class SubtitleInterceptor {
         
         // 儲存到對應的屬性
         if (type === 'primary') {
+          this.noteAttributedPromotion('primary', matchedKey, languageData.requestInfo);
           this.primarySubtitles = subtitles;
           this.primaryTimeIndex = timeIndex;
           this.primarySubtitleMeta = this.createSubtitleSlotMeta(matchedKey, languageData);
           this.reevaluateSecondarySuppression();
           this.lastSubtitleMissingReasons.primary = null;
+          this.noteSlotReady('primary');
           this.dispatchSubtitleReadinessChanged('primary-cache-loaded', { slot: type, languageCode, cacheKey: matchedKey });
         } else if (type === 'secondary') {
+          this.noteAttributedPromotion('secondary', matchedKey, languageData.requestInfo);
           this.secondarySubtitles = subtitles;
           this.secondaryTimeIndex = timeIndex;
           this.secondarySubtitleMeta = this.createSubtitleSlotMeta(matchedKey, languageData);
           this.secondarySubtitleMeta.isCC = this.selectedSecondaryTrack?.isCC || false;
           this.secondarySubtitleMeta.degraded = this.selectedSecondaryTrack?.degraded || false;
           this.lastSubtitleMissingReasons.secondary = null;
+          this.noteSlotReady('secondary');
           this.dispatchSubtitleReadinessChanged('secondary-cache-loaded', { slot: type, languageCode, cacheKey: matchedKey });
         }
         
@@ -1339,9 +1397,10 @@ class SubtitleInterceptor {
     const effective = normalizeSubtitleLanguage(this.effectiveSecondaryLanguage);
     if (!effective || (effective !== normalizeSubtitleLanguage(selected?.code) &&
       effective !== normalizeSubtitleLanguage(this._secondaryTrackSelection?.languageCode))) return false;
-    const sourceLanguage = evidence?.requestInfo?.currentTrackAtRequest?.code || evidence?.sourceLanguage || languageCode;
+    const track = evidence?.requestInfo?.attributedTrack ?? evidence?.requestInfo?.currentTrackAtRequest;
+    const sourceLanguage = track?.code || evidence?.sourceLanguage || languageCode;
     if (!selected || normalizeSubtitleLanguage(sourceLanguage) !== normalizeSubtitleLanguage(selected.code)) return false;
-    const trackId = evidence?.trackId ?? evidence?.requestInfo?.currentTrackAtRequest?.trackId ?? null;
+    const trackId = track?.trackId ?? evidence?.trackId ?? null;
     return selected.trackId === null || selected.trackId === undefined || trackId === selected.trackId;
   }
 
@@ -1810,7 +1869,15 @@ class SubtitleInterceptor {
         });
       }
       // 池裡已有候選時，Netflix 可能只更新原生字幕而不重發請求。
+      // 若 primary 是由 manifest attribution 就緒，且此語言的池內資料明確屬於其他集，
+      // 就不要浪費 DOM 採樣窗，直接走切軌取得目前集資料。
+      const primaryAttributionTrusted = this.isLanguageSlotReady(this.primaryLanguage, 'primary') &&
+        this.primarySubtitleMeta?.attributionSource === 'manifest-prefetch' &&
+        String(this.primarySubtitleMeta?.attributedViewableId) === String(context.videoId);
+      const foreignOnlyRaw = primaryAttributionTrusted &&
+        this.hasForeignOnlyRawTTMLCandidate(rawPoolSnapshot, selected.code, context.videoId);
       const hasRawCandidate = this.isPrimarySlotLockedToCurrentVideo() &&
+        !foreignOnlyRaw &&
         this.hasRawTTMLCandidate(rawPoolSnapshot, selected.code);
       const current = await this.getCurrentNetflixLanguage();
       if (!isSelectedCurrent()) return { success: false, reason: 'stale-secondary-acquisition' };
@@ -1858,6 +1925,7 @@ class SubtitleInterceptor {
       }
     }
     if (!isCurrent()) return { success: false, reason: 'stale-secondary-acquisition' };
+    this.transitionMetrics.switchTrackTimeoutCount += 1;
     return this.setLanguageAcquisitionResult('secondary', {
       success: false, languageCode, reason: 'switch-track-timeout', selectedTrack: this.selectedSecondaryTrack
     });
@@ -2134,6 +2202,31 @@ class SubtitleInterceptor {
     });
   }
 
+  /**
+   * 目標語言在 raw pool 只有「明確屬於其他 viewable」的 entry 時，DOM recovery 不可能
+   * 命中目前集，直接走切軌可省下固定 3 秒採樣。
+   */
+  hasForeignOnlyRawTTMLCandidate(result, languageCode, viewableId) {
+    if (!result?.ok || !viewableId) return false;
+    let matched = 0;
+    let belongsToCurrent = false;
+    for (const [cacheKey, data] of Object.entries(result.value.entries)) {
+      const sessionId = data?.requestInfo?.sessionIdAtRequest || data?.requestInfo?.playbackSnapshot?.sessionId;
+      if (sessionId && !(typeof sessionId === 'string' && sessionId.startsWith('watch-'))) continue;
+      if (!this.matchesLanguageForAcquisition(data?.language, languageCode)) continue;
+      matched += 1;
+      const attribution = this.getRequestAttribution(data?.requestInfo);
+      const parsedKey = this.parseCacheKey(cacheKey);
+      const candidateViewableId = attribution?.viewableId ??
+        (data.requestInfo?.prefetchPending ? data.requestInfo.prefetchTargetViewableId : parsedKey?.videoId);
+      if (!candidateViewableId || candidateViewableId === String(viewableId)) {
+        belongsToCurrent = true;
+        break;
+      }
+    }
+    return matched > 0 && !belongsToCurrent;
+  }
+
   findAlternateLanguage(targetLanguage, availableLanguages, preferredLanguage = null) {
     const candidates = (availableLanguages || [])
       .filter(language => language?.code && !language.isNoneTrack && !this.matchesLanguageForAcquisition(language.code, targetLanguage));
@@ -2381,8 +2474,8 @@ class SubtitleInterceptor {
       if (!this.matchesLanguageForAcquisition(event.language, waiter.languageCode)) {
         continue;
       }
-      if (waiter.trackId !== null && waiter.trackId !== undefined &&
-        event.requestInfo?.currentTrackAtRequest?.trackId !== waiter.trackId) continue;
+      const track = event.requestInfo?.attributedTrack ?? event.requestInfo?.currentTrackAtRequest;
+      if (waiter.trackId != null && track?.trackId !== waiter.trackId) continue;
 
       if (!gate.accepted) {
         this.log(`忽略不符合目前 PlaybackContext 的 ${waiter.languageCode} 攔截事件:`, gate);
@@ -2721,6 +2814,7 @@ class SubtitleInterceptor {
       subtitleReadiness,
       lastAcquisitionResults: this.lastAcquisitionResults,
       pendingAcquisitionWaiters: this.acquisitionWaiters.size,
+      transitionMetrics: this.getTransitionMetrics(),
       nativeSubtitleVisibility: subtitleReadiness.nativeSubtitle,
       // DOM overlap matcher 除錯資訊（僅在有 active matcher 時提供）
       domOverlapMatcher: this.domOverlapMatcher?.getDebugInfo() || null,
@@ -2754,6 +2848,8 @@ class SubtitleInterceptor {
           // attribution 診斷欄位
           attributionReason: requestInfo.attributionReason || null,
           attributedVideoId: requestInfo.attributedVideoId || null,
+          attributedViewableId: requestInfo.attributedViewableId || null,
+          attributionSource: requestInfo.attributionSource || null,
           overlapScore: requestInfo.overlapScore || null
         };
       }),
@@ -3064,6 +3160,22 @@ class SubtitleInterceptor {
   }
 
   /**
+   * 讀取 page script 記錄的 prefetch 歸屬。request-time evidence 仍是原始快照，
+   * attribution 只說明這份內容實際屬於哪一個 viewable。
+   */
+  getRequestAttribution(requestInfo) {
+    if (!requestInfo || requestInfo.attributionSource !== 'manifest-prefetch') return null;
+    const viewableId = requestInfo.attributedViewableId == null ? null : String(requestInfo.attributedViewableId);
+    if (!viewableId) return null;
+    return {
+      source: requestInfo.attributionSource,
+      viewableId,
+      evidence: requestInfo.attributionEvidence || null,
+      candidateGeneration: requestInfo.attributionCandidateGeneration ?? null
+    };
+  }
+
+  /**
    * 判斷 requestInfo 是否為有效的 native-dom-match 歸屬。
    * 只有通過此檢查的 entry 才能在 evaluateSubtitleGate 中豁免特定 mismatch 拒絕。
    */
@@ -3112,6 +3224,7 @@ class SubtitleInterceptor {
     const requestTrack = requestInfo?.currentTrackAtRequest ||
       requestInfo?.playbackSnapshot?.currentTrack ||
       null;
+    const attribution = this.getRequestAttribution(requestInfo);
 
     const baseResult = {
       accepted: false,
@@ -3124,6 +3237,7 @@ class SubtitleInterceptor {
       evidenceVideoId: derivedVideoId,
       evidenceConfidence: derived?.confidence || null,
       evidenceReason: derived?.reason || null,
+      attribution,
       requestSessionId,
       contextSessionId,
       requestTrack: requestTrack ? {
@@ -3158,8 +3272,24 @@ class SubtitleInterceptor {
       return { ...baseResult, reason: 'request-session-not-watch' };
     }
 
+    // prefetch 內容只屬於 manifest 指出的集數；這是不可豁免的硬性檢查，
+    // 即使 DOM 文字剛好相符，也不能把下一集內容放進目前 slot。
+    const attributionIsCurrent = !!attribution && attribution.viewableId === String(currentVideoId);
+    if (attribution && !attributionIsCurrent) {
+      return { ...baseResult, reason: 'attributed-viewable-mismatch' };
+    }
+
     // 檢查是否為 native-dom-match 歸屬，可豁免特定 video/session mismatch
-    const isDomMatch = this.isNativeDomMatchedRequest(requestInfo, context);
+    // 未確認的 prefetch 可在目標集使用既有 DOM 復原，但不得在來源集靠相似台詞取得歸屬。
+    const isDomMatch = !attribution &&
+      (!requestInfo?.prefetchPending ||
+        (requestInfo.prefetchTargetViewableId === currentVideoId && contextSessionId === requestSessionId)) &&
+      this.isNativeDomMatchedRequest(requestInfo, context);
+    if (!isDomMatch && (requestInfo?.prefetchPending ||
+        (attribution && (context.state !== 'ready' || !requestSessionId || !contextSessionId ||
+          attribution.evidence !== 'track-directory-url' || requestInfo.attributedTrack?.trackId == null)))) {
+      return { ...baseResult, reason: 'prefetch-attribution-unverified' };
+    }
 
     // Exemptible: watch-to-watch request-session-mismatch
     if (!isDomMatch &&
@@ -3172,18 +3302,29 @@ class SubtitleInterceptor {
     }
 
     // 非豁免：evidence-none（DOM match 可豁免 confidence=none 的證據不足）
-    if (!isDomMatch && derived?.confidence === 'none') {
+    if (!isDomMatch && !attributionIsCurrent && derived?.confidence === 'none') {
       return { ...baseResult, reason: `evidence-${derived.confidence}` };
     }
 
-    // Exemptible: evidence-video-mismatch
-    if (!isDomMatch && derivedVideoId && derivedVideoId !== currentVideoId) {
+    // Exemptible: evidence-video-mismatch。prefetch attribution 指向目前 viewable 時，
+    // request-time snapshot 仍是上一集，屬預期行為。
+    if (!isDomMatch && !attributionIsCurrent && derivedVideoId && derivedVideoId !== currentVideoId) {
       return { ...baseResult, reason: 'evidence-video-mismatch' };
     }
 
     // Exemptible: cache-key-video-mismatch
-    if (!isDomMatch && parsedVideoId !== currentVideoId) {
+    if (!isDomMatch && !attributionIsCurrent && parsedVideoId !== currentVideoId) {
       return { ...baseResult, reason: 'cache-key-video-mismatch' };
+    }
+
+    if (attributionIsCurrent) {
+      return {
+        ...baseResult,
+        accepted: true,
+        reason: 'accepted-manifest-prefetch-attribution',
+        attribution,
+        attributedViewableId: attribution.viewableId
+      };
     }
 
     // 若為 DOM match 歸屬，回傳 accepted-native-dom-match
@@ -3233,6 +3374,10 @@ class SubtitleInterceptor {
     const gate = this.evaluateSubtitleGate(cacheKey, data?.requestInfo);
     const context = this.getCurrentPlaybackContext();
     const requestInfo = data?.requestInfo || {};
+    const attribution = this.getRequestAttribution(requestInfo);
+    const isAttributionEntry = !!attribution && attribution.viewableId === String(context.videoId);
+    const parsedLanguage = this.parseCacheKey(cacheKey)?.language || null;
+    const requestTrack = requestInfo.attributedTrack ?? requestInfo.currentTrackAtRequest;
     const isDomMatch = requestInfo.attributionReason === 'native-dom-match' &&
       requestInfo.attributedVideoId === context.videoId;
 
@@ -3244,10 +3389,16 @@ class SubtitleInterceptor {
       contextState: context.state,
       gate,
       rawMetadata: data?.rawMetadata || data?.metadata || requestInfo?.rawTtmlMetadata || null,
-      trackId: requestInfo.currentTrackAtRequest?.trackId ?? null,
-      sourceLanguage: requestInfo.currentTrackAtRequest?.code ?? null,
+      trackId: requestTrack?.trackId ?? null,
+      sourceLanguage: requestTrack?.code ?? (isAttributionEntry ? parsedLanguage : null),
       assignedAt: Date.now()
     };
+
+    if (isAttributionEntry) {
+      meta.attributionSource = attribution.source;
+      meta.attributedViewableId = attribution.viewableId;
+      meta.attributionEvidence = attribution.evidence;
+    }
 
     // DOM matched entry 加入 attribution 欄位
     if (isDomMatch) {
@@ -3257,7 +3408,13 @@ class SubtitleInterceptor {
     }
 
     // 加入 slot lock-in metadata，防止短暫 PlaybackContext 轉換時閃爍
-    if (isDomMatch) {
+    if (isAttributionEntry) {
+      // 播放器的軌道清單已確認內容屬於目前 viewable。
+      meta.lockedVideoId = context.videoId;
+      meta.lockConfidence = 'high';
+      meta.lockReason = 'manifest-prefetch-attribution';
+      meta.isProvisional = false;
+    } else if (isDomMatch) {
       // DOM match：高信賴鎖定到 attributedVideoId
       meta.lockedVideoId = context.videoId;
       meta.lockConfidence = 'high';
@@ -3287,6 +3444,12 @@ class SubtitleInterceptor {
 
     // 若 lock 指向不同影片，立即拒絕
     if (meta.lockedVideoId && meta.lockedVideoId !== context.videoId) {
+      return false;
+    }
+
+    // prefetch 歸屬只能套用到它指向的 viewable；E2 片尾的 E3 內容不可留在 E2 slot。
+    if (meta.attributedViewableId &&
+        (context.state !== 'ready' || String(meta.attributedViewableId) !== String(context.videoId))) {
       return false;
     }
 
@@ -4542,6 +4705,20 @@ class SubtitleInterceptor {
       role = this.resolveLanguageRole(language);
     }
 
+    // 硬性 invariant：任何帶 prefetch 歸屬的內容只能進到它指向的 viewable。
+    const attribution = this.getRequestAttribution(metadata?.requestInfo);
+    if (attribution && (!currentContext.videoId || attribution.viewableId !== String(currentContext.videoId))) {
+      this.transitionMetrics.blockedWrongViewablePromotionCount += 1;
+      this.recordDebugEvent('PROMOTION_BLOCKED_WRONG_VIEWABLE', {
+        role,
+        language,
+        cacheKey: metadata?.cacheKey || null,
+        attributedViewableId: attribution.viewableId,
+        currentVideoId: currentContext.videoId || null
+      });
+      return { promote: false, reason: 'attributed-viewable-mismatch', existingSlotCacheKey: null };
+    }
+
     const existingSubtitles = role === 'primary' ? this.primarySubtitles : this.secondarySubtitles;
     const existingMeta = role === 'primary' ? this.primarySubtitleMeta : this.secondarySubtitleMeta;
 
@@ -4637,9 +4814,11 @@ class SubtitleInterceptor {
     }
     
     // 步驟3: 驗證是否為當前影片的字幕
-    // DOM match 歸屬的 entry 即使 cacheKey videoId 不符，仍視為當前影片
+    // DOM match 歸屬與 manifest-prefetch attribution 即使 cacheKey videoId 不符，
+    // 只要歸屬指向目前 viewable，仍視為當前影片。
     const isCurrentVideo = (parsedKey.videoId === currentVideoId) ||
-      (gate.reason === 'accepted-native-dom-match');
+      (gate.reason === 'accepted-native-dom-match') ||
+      (gate.reason === 'accepted-manifest-prefetch-attribution');
 
     if (!isCurrentVideo) {
       this.log(`字幕屬於其他影片（可能是預載），僅緩存不立即處理:`, {
@@ -4812,6 +4991,7 @@ class SubtitleInterceptor {
 
     // 檢查是否是我們需要的語言（支援 base-code fallback）
     if (this.matchesLanguageForAcquisition(language, this.primaryLanguage, langMatchOpts) && canPromote('primary')) {
+      this.noteAttributedPromotion('primary', metadata.cacheKey, metadata.requestInfo);
       this.primarySubtitles = subtitles;
       this.primaryTimeIndex = metadata.timeIndex || this.primaryTimeIndex;
       // 改用 createSubtitleSlotMeta 確保 attribution 欄位被記錄
@@ -4822,6 +5002,7 @@ class SubtitleInterceptor {
       this.primarySubtitleMeta.targetLanguage = this.primaryLanguage;
       this.reevaluateSecondarySuppression();
       this.lastSubtitleMissingReasons.primary = null;
+      this.noteSlotReady('primary');
       this.dispatchSubtitleReadinessChanged('primary-slot-updated', {
         cacheKey: metadata.cacheKey || null,
         language
@@ -4843,6 +5024,7 @@ class SubtitleInterceptor {
     }
     if (this.matchesSelectedSecondaryTrack(language, metadata) && this.dualSubtitleEnabled &&
       !this.isSecondarySuppressed() && canPromote('secondary')) {
+      this.noteAttributedPromotion('secondary', metadata.cacheKey, metadata.requestInfo);
       this.secondarySubtitles = subtitles;
       this.secondaryTimeIndex = metadata.timeIndex || this.secondaryTimeIndex;
       // 改用 createSubtitleSlotMeta 確保 attribution 欄位被記錄
@@ -4853,6 +5035,7 @@ class SubtitleInterceptor {
       this.secondarySubtitleMeta.isCC = this.selectedSecondaryTrack?.isCC || false;
       this.secondarySubtitleMeta.degraded = this.selectedSecondaryTrack?.degraded || false;
       this.lastSubtitleMissingReasons.secondary = null;
+      this.noteSlotReady('secondary');
       this.dispatchSubtitleReadinessChanged('secondary-slot-updated', {
         cacheKey: metadata.cacheKey || null,
         language
@@ -4881,14 +5064,28 @@ class SubtitleInterceptor {
     
     let cleanedCount = 0;
     let preservedDomMatchCount = 0;
+    let preservedAttributionCount = 0;
     const keysToDelete = [];
     
     // 遍歷所有緩存，找出不屬於當前影片的數據
     for (const [cacheKey, data] of this.interceptedSubtitles) {
       const parsedKey = this.parseCacheKey(cacheKey);
       if (parsedKey && parsedKey.videoId !== currentVideoId) {
-        // DOM match 歸屬且 attributedVideoId 為目前影片者應保留
         const requestInfo = data?.requestInfo || {};
+        // 換集時，預載資料的 key 仍是上一集；attribution 指向新集時必須保留。
+        const attribution = this.getRequestAttribution(requestInfo);
+        if (attribution && attribution.viewableId === String(currentVideoId)) {
+          preservedAttributionCount++;
+          this.recordDebugEvent('CACHE_PREFETCH_ATTRIBUTION_PRESERVED', {
+            cacheKey,
+            attributedViewableId: attribution.viewableId,
+            cacheKeyVideoId: parsedKey.videoId,
+            currentVideoId,
+            language: data?.language || null
+          });
+          continue; // 保留此 entry
+        }
+        // DOM match 歸屬且 attributedVideoId 為目前影片者應保留
         if (requestInfo.attributionReason === 'native-dom-match' &&
             requestInfo.attributedVideoId === currentVideoId) {
           preservedDomMatchCount++;
@@ -4912,8 +5109,8 @@ class SubtitleInterceptor {
       this.log(`清理舊影片緩存: ${key}`);
     });
     
-    if (cleanedCount > 0 || preservedDomMatchCount > 0) {
-      this.log(`✅ 已清理 ${cleanedCount} 個舊影片的緩存數據，保留了 ${preservedDomMatchCount} 個 DOM match 歸屬的緩存`);
+    if (cleanedCount > 0 || preservedDomMatchCount > 0 || preservedAttributionCount > 0) {
+      this.log(`✅ 已清理 ${cleanedCount} 個舊影片的緩存數據，保留了 ${preservedDomMatchCount} 個 DOM match、${preservedAttributionCount} 個 prefetch attribution 歸屬的緩存`);
       
       // 清理後重置當前字幕數據（如果它們不屬於當前影片）
       this.validateCurrentSubtitles(currentVideoId);
@@ -4961,7 +5158,9 @@ class SubtitleInterceptor {
       const requestInfo = data?.requestInfo || {};
       const isDomMatch = requestInfo.attributionReason === 'native-dom-match' &&
         requestInfo.attributedVideoId === currentVideoId;
-      const videoIdMatch = parsedKey.videoId === currentVideoId || isDomMatch;
+      const attribution = this.getRequestAttribution(requestInfo);
+      const isAttributed = !!attribution && attribution.viewableId === String(currentVideoId);
+      const videoIdMatch = parsedKey.videoId === currentVideoId || isDomMatch || isAttributed;
 
       if (videoIdMatch &&
           this.matchesLanguageForAcquisition(parsedKey.language, language) &&
@@ -5007,6 +5206,7 @@ class SubtitleInterceptor {
       this._renderGeneration += 1;
       this._hasSubpalEverShownSubtitle = false;
       this.lastRenderedSubtitle = null;
+      this.beginTransitionMetrics(newVideoId);
       dispatchInternalEvent({
         type: 'SUBTITLE_RENDER_RESET',
         renderGeneration: this._renderGeneration,

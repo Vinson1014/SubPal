@@ -98,6 +98,34 @@
     }
   }
 
+  // prefetch 候選只保留短命窗；換片或離開播放頁後由 route 檢查失效。
+  const PREFETCH_CANDIDATE_TTL_MS = 120000;
+  const PREFETCH_NEXT_VIEWABLE_KEYS = ['viewableId', 'mainViewableId', 'movieId', 'videoId', 'id', 'segmentId'];
+
+  function normalizeViewableId(value) {
+    try {
+      if (typeof value === 'number') value = String(value);
+      if (typeof value !== 'string') return null;
+      const id = value.split(':')[0].trim();
+      return /^\d+$/.test(id) ? id : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 只從 Netflix 的 next-viewable 提示欄位收集 id。
+   * 這些是未公開介面；任何一層讀不到都不建立候選，也不影響一般攔截流程。
+   */
+  function collectNextViewableIdHints(target, value) {
+    const values = value && typeof value === 'object' ?
+      PREFETCH_NEXT_VIEWABLE_KEYS.map(key => value[key]) : [value];
+    for (const item of values) {
+      const id = normalizeViewableId(item);
+      if (id) target.add(id);
+    }
+  }
+
   function buildPlaybackSessionDetails(api) {
     let sessions = [];
     try {
@@ -574,6 +602,17 @@
       this.requestCache = new Map();
       this.latestManifestVideoId = null; // 從 licensedmanifest 追蹤的真實 videoId（僅供 legacy 診斷用）
       this.latestManifestEvidence = null; // 診斷用，記錄最新 licensedmanifest encrypted wrapper 證據，含 manifestEncrypted/mappingAvailable 狀態
+      this.prefetchCandidate = null; // 已驗證的下一集預載候選，只用於 attribution，不直接產生字幕
+      this.prefetchGeneration = 0;
+      this.contentIdToCacheKey = new Map(); // 以 nttm:uuid / body hash 去重，不用 URL t token
+      this.prefetchStats = {
+        candidateCreatedCount: 0,
+        candidateRejectedCount: 0,
+        titlePageCandidateRejectedCount: 0,
+        nextViewableUnavailableCount: 0,
+        attributedTtmlCount: 0,
+        contentDedupedCount: 0
+      };
       this.debugEvents = [];
       this.maxDebugEvents = 50;
       this.nextRequestId = 1;
@@ -693,6 +732,224 @@
     }
 
     /**
+     * 從 licensedmanifest URL 取出 prefetch 證據（viewable 與請求種類）。
+     */
+    extractManifestRequestInfo(url) {
+      try {
+        const params = new URL(url, location.href).searchParams;
+        return {
+          viewableId: normalizeViewableId(params.get('mainContentViewableId')),
+          reqName: params.get('reqName') || null
+        };
+      } catch (error) {
+        debugLog('解析 licensedmanifest URL 失敗:', error.message);
+        return { viewableId: null, reqName: null };
+      }
+    }
+
+    /**
+     * 取得播放器對「下一集」的提示。任何一層 internal API 不存在就回傳 null，
+     * 呼叫端必須 fail closed，不能單憑 manifest 出現就建立候選。
+     */
+    getNextViewableIdHints() {
+      const pageUrlVideoId = this.extractVideoIdFromUrl(location.href);
+      if (!pageUrlVideoId) return null; // title／browse 頁面沒有播放候選
+
+      const snapshot = this.getActivePlaybackSnapshot();
+      if (!isWatchSessionId(snapshot.selectedSessionId)) return null;
+      if (!['high', 'medium'].includes(snapshot.sessionSelectionConfidence)) return null;
+      const playerVideoIds = [snapshot.playerApiVideoId, snapshot.movieId].filter(Boolean);
+      if (!playerVideoIds.length || playerVideoIds.some(id => id !== pageUrlVideoId)) return null;
+
+      const hints = new Set();
+      try {
+        const api = getNetflixPlayerAPI();
+        if (!api) return null;
+        const videoPlayer = api.videoPlayer?.getVideoPlayerBySessionId?.(snapshot.selectedSessionId);
+        if (!videoPlayer) return null;
+
+        const internalPlayer = typeof videoPlayer.getInternalPlayer === 'function' ?
+          videoPlayer.getInternalPlayer() : null;
+        const playback = internalPlayer?.playback;
+        collectNextViewableIdHints(hints, playback?.nextViewableInfoToPrepare);
+        collectNextViewableIdHints(hints, playback?.nextVideoIdentity);
+        collectNextViewableIdHints(hints, playback?.viewableStateManager?.nextViewableInfoToPrepare);
+        const nextSegments = playback?.playgraphState?._nextSegmentMap;
+        const segmentId = internalPlayer?.segment?.id;
+        if (segmentId && normalizeViewableId(segmentId) === pageUrlVideoId) {
+          collectNextViewableIdHints(hints, nextSegments?.get?.(segmentId));
+        }
+        collectNextViewableIdHints(hints, playback?.playgraphState?.nextSegment);
+        collectNextViewableIdHints(hints, typeof videoPlayer.getNextVideoId === 'function' ?
+          videoPlayer.getNextVideoId() : null);
+
+        const sessionData = typeof api.getSessionDataBySessionId === 'function' ?
+          api.getSessionDataBySessionId(snapshot.selectedSessionId) : null;
+        collectNextViewableIdHints(hints, sessionData?.nextVideoIdentity);
+        collectNextViewableIdHints(hints, sessionData?.nextViewableInfoToPrepare);
+      } catch (error) {
+        debugLog('讀取 next viewable 提示失敗，略過 prefetch 候選:', error.message);
+        return null;
+      }
+
+      return hints.size > 0 ? hints : null;
+    }
+
+    /**
+     * 收到 licensedmanifest 時，只有能被播放器 next-viewable 提示驗證的 postplay
+     * 目標才建立候選。title／browse 或廣告 manifest 一律不建立。
+     */
+    considerPrefetchCandidate(manifestInfo, manifestEvidence) {
+      const pageUrlVideoId = this.extractVideoIdFromUrl(location.href);
+      if (manifestInfo.reqName?.toLowerCase() !== 'postplay/licensedmanifest') return;
+      if (!pageUrlVideoId) {
+        // 離開播放頁後頁面層 prefetch 與目前播放無關。
+        this.prefetchCandidate = null;
+        this.prefetchStats.titlePageCandidateRejectedCount += 1;
+        return;
+      }
+
+      if (!manifestInfo.viewableId) return;
+      if (manifestInfo.viewableId === pageUrlVideoId) {
+        // 目前集自己的 manifest 不是下一集訊號；保留既有候選，交由 route 或 TTL 失效。
+        return;
+      }
+
+      const snapshot = this.getActivePlaybackSnapshot();
+      const activePlayerVideoId = snapshot.playerApiVideoId || snapshot.movieId || null;
+      const trusted = isWatchSessionId(snapshot.selectedSessionId) &&
+        ['high', 'medium'].includes(snapshot.sessionSelectionConfidence) &&
+        activePlayerVideoId && String(activePlayerVideoId) === pageUrlVideoId;
+      if (!trusted) {
+        this.prefetchStats.candidateRejectedCount += 1;
+        return;
+      }
+
+      const hints = this.getNextViewableIdHints();
+      if (!hints) {
+        this.prefetchStats.nextViewableUnavailableCount += 1;
+        this.recordDebugEvent('PREFETCH_CANDIDATE_SKIPPED', {
+          reason: 'next-viewable-unavailable',
+          viewableId: manifestInfo.viewableId,
+          manifestRequestId: manifestEvidence.requestId
+        });
+        return;
+      }
+      if (!hints.has(manifestInfo.viewableId)) {
+        this.prefetchStats.candidateRejectedCount += 1;
+        this.recordDebugEvent('PREFETCH_CANDIDATE_SKIPPED', {
+          reason: 'viewable-not-next',
+          viewableId: manifestInfo.viewableId,
+          nextViewableIds: [...hints],
+          manifestRequestId: manifestEvidence.requestId
+        });
+        return;
+      }
+
+      const now = Date.now();
+      const existing = this.prefetchCandidate;
+      if (existing?.viewableId === manifestInfo.viewableId && existing.sourceViewableId === pageUrlVideoId &&
+          existing.sessionIdAtOpen === snapshot.selectedSessionId && now <= existing.expiresAt) return;
+      const candidate = {
+        viewableId: manifestInfo.viewableId,
+        sourceViewableId: pageUrlVideoId,
+        sessionIdAtOpen: snapshot.selectedSessionId,
+        manifestRequestId: manifestEvidence.requestId,
+        reqName: manifestInfo.reqName,
+        openedAt: now,
+        expiresAt: now + PREFETCH_CANDIDATE_TTL_MS,
+        generation: ++this.prefetchGeneration,
+        source: 'licensedmanifest-postplay'
+      };
+      this.prefetchCandidate = candidate;
+      this.prefetchStats.candidateCreatedCount += 1;
+      this.recordDebugEvent('PREFETCH_CANDIDATE_CREATED', {
+        ...candidate,
+        nextViewableIds: [...hints]
+      });
+    }
+
+    getPrefetchCandidateAtRequest(requestInfo) {
+      const candidate = this.prefetchCandidate;
+      if (!candidate) return null;
+      if (requestInfo.requestTime < candidate.openedAt || requestInfo.requestTime > candidate.expiresAt ||
+          requestInfo.sessionIdAtRequest !== candidate.sessionIdAtOpen ||
+          requestInfo.activePlayerVideoIdAtRequest !== candidate.sourceViewableId ||
+          ![candidate.sourceViewableId, candidate.viewableId].includes(requestInfo.pageUrlVideoIdAtRequest)) return null;
+      return candidate;
+    }
+
+    // 只讀已綁定 movieId 的軌道清單。簽名 URL 只在此比對，不用來推導內容 ID。
+    findPrefetchTrack(playback, viewableId, requestUrl) {
+      const directory = playback?.playbackViewablesDataByMovieId;
+      const viewable = directory?.get?.(Number(viewableId)) ?? directory?.get?.(viewableId);
+      if (!viewable || String(viewable.movieId ?? viewable.mainViewableId) !== viewableId) return [];
+      const tracks = [
+        viewable.tracks?.timedTextTrack,
+        ...(viewable.tracks?.audioTrack?.timedTextTrackList ?? []),
+        ...(viewable.parsedManifest?.audioTrackList ?? []).flatMap(audio => audio?.timedTextTrackList ?? [])
+      ];
+      const matches = new Map();
+      for (const track of tracks) {
+        if (!Array.isArray(track?.urls) || !track.urls.some(url => (url?.url ?? url) === requestUrl)) continue;
+        const projected = projectPrivateTrack(track);
+        // 保留模糊 match：若另一集也對應同一 URL，不能因這邊缺 trackId 就忽略。
+        const usable = projected && !projected.isNoneTrack && !projected.isForcedNarrative &&
+          !track.none && !track.forced && !track.isImageBased;
+        if (!matches.has(projected?.trackId ?? null) || !usable) {
+          matches.set(projected?.trackId ?? null, usable ? projected : null);
+        }
+      }
+      return [...matches.values()];
+    }
+
+    resolvePrefetchAttribution(requestInfo, snapshot) {
+      const candidate = this.prefetchCandidate;
+      if (!requestInfo.prefetchPending || !candidate || Date.now() > candidate.expiresAt ||
+          requestInfo.attributionCandidateGeneration !== candidate.generation ||
+          snapshot.selectedSessionId !== candidate.sessionIdAtOpen ||
+          ![candidate.sourceViewableId, candidate.viewableId].includes(snapshot.pageUrlVideoId)) return;
+      const playerVideoIds = [snapshot.playerApiVideoId, snapshot.movieId].filter(Boolean);
+      if (!playerVideoIds.length ||
+          playerVideoIds.some(id => id !== candidate.sourceViewableId && id !== candidate.viewableId)) return;
+      try {
+        const player = getNetflixPlayerAPI()?.videoPlayer?.getVideoPlayerBySessionId?.(candidate.sessionIdAtOpen);
+        const playback = player?.getInternalPlayer?.()?.playback;
+        const source = this.findPrefetchTrack(playback, candidate.sourceViewableId, requestInfo.url);
+        const next = this.findPrefetchTrack(playback, candidate.viewableId, requestInfo.url);
+        if (source.length === 1 && source[0]?.trackId != null && !next.length) {
+          requestInfo.prefetchPending = false;
+          requestInfo.attributedTrack = source[0];
+        } else if (!source.length && next.length === 1 && next[0]?.trackId != null) {
+          Object.assign(requestInfo, {
+            prefetchPending: false,
+            attributedViewableId: candidate.viewableId,
+            attributedTrack: next[0],
+            attributionSource: 'manifest-prefetch',
+            attributionEvidence: 'track-directory-url',
+            attributionManifestRequestId: candidate.manifestRequestId
+          });
+          this.prefetchStats.attributedTtmlCount += 1;
+        }
+      } catch (error) {
+        debugLog('無法驗證預載字幕 URL，保留原生字幕備援:', error.message);
+      }
+    }
+
+    /**
+     * 換頁時只保留仍指向候選目標的路徑；離開播放頁或跳到其他作品即失效。
+     */
+    handleRouteVideoChange(oldVideoId, newVideoId) {
+      const candidate = this.prefetchCandidate;
+      if (!candidate) return;
+      const enteringCandidate = newVideoId === candidate.viewableId;
+      const stayingOnSource = newVideoId === candidate.sourceViewableId && oldVideoId === candidate.sourceViewableId;
+      if (enteringCandidate || stayingOnSource) return;
+      this.prefetchCandidate = null;
+      this.recordDebugEvent('PREFETCH_CANDIDATE_CLEARED', { oldVideoId, newVideoId });
+    }
+
+    /**
      * 依 request-time evidence 推導字幕可能歸屬的 videoId（僅記錄，不改變現有 cache key 行為）
      */
     deriveSubtitleVideoId(evidence) {
@@ -758,6 +1015,14 @@
         playbackSnapshot
       };
 
+      // manifest 只限定查證範圍；TTML 必須有播放器軌道證據才能確定歸屬。
+      const candidate = this.getPrefetchCandidateAtRequest(evidence);
+      if (candidate) {
+        evidence.prefetchPending = true;
+        evidence.prefetchTargetViewableId = candidate.viewableId;
+        evidence.attributionCandidateGeneration = candidate.generation;
+      }
+
       const derivedSubtitleVideo = this.deriveSubtitleVideoId(evidence);
 
       return {
@@ -788,6 +1053,8 @@
         sessionSelectionConfidence: requestInfo.sessionSelectionConfidenceAtRequest,
         currentTrack: requestInfo.currentTrackAtRequest,
         derivedSubtitleVideo: requestInfo.derivedSubtitleVideo,
+        attributedViewableId: requestInfo.attributedViewableId || null,
+        attributionSource: requestInfo.attributionSource || null,
         pageUrl: requestInfo.pageUrl,
         ...extra
       };
@@ -846,9 +1113,11 @@
         if (this._interceptorUrl) {
           // 攔截 licensedmanifest 請求，記錄 encrypted wrapper 證據（不解析 payload 作為字幕 mapping）
           if (this._interceptorUrl.includes('licensedmanifest')) {
-            const manifestVideoId = self.extractManifestVideoId(this._interceptorUrl);
+            const manifestInfo = self.extractManifestRequestInfo(this._interceptorUrl);
+            const manifestVideoId = manifestInfo.viewableId;
             const manifestEvidence = {
               videoId: manifestVideoId,
+              reqName: manifestInfo.reqName,
               url: this._interceptorUrl,
               requestId: `licensedmanifest-${Date.now()}-${self.nextRequestId++}`,
               requestTime: Date.now(),
@@ -862,8 +1131,10 @@
             if (manifestVideoId) {
               self.latestManifestVideoId = manifestVideoId;
             }
+            self.considerPrefetchCandidate(manifestInfo, manifestEvidence);
             self.recordDebugEvent('licensedmanifest', {
               manifestVideoId,
+              reqName: manifestInfo.reqName,
               url: this._interceptorUrl,
               manifestEvidence
             });
@@ -942,14 +1213,6 @@
       }
 
       debugLog('字幕攔截器已停止');
-    }
-
-    /**
-     * 從 licensedmanifest URL 提取 mainContentViewableId（真實 videoId）
-     */
-    extractManifestVideoId(url) {
-      const match = url.match(/mainContentViewableId=(\d+)/);
-      return match ? match[1] : null;
     }
 
     /**
@@ -1316,7 +1579,10 @@
           currentTrackAtRequest: requestInfo.currentTrackAtRequest || null,
           playbackSnapshot: requestInfo.playbackSnapshot || null,
           derivedSubtitleVideo: requestInfo.derivedSubtitleVideo || null,
-          manifestEvidenceAtRequest: requestInfo.manifestEvidenceAtRequest || null
+          manifestEvidenceAtRequest: requestInfo.manifestEvidenceAtRequest || null,
+          attributedViewableId: requestInfo.attributedViewableId || null,
+          attributionSource: requestInfo.attributionSource || null,
+          attributionEvidence: requestInfo.attributionEvidence || null
         },
         responseTimeEvidence: requestInfo.responseTimeEvidence || null,
         classification
@@ -1369,14 +1635,20 @@
       }
 
       const language = classification.xmlLang || this.parseTTMLLanguage(content);
+      this.resolvePrefetchAttribution(requestInfo, responseTimeEvidence.playbackSnapshot);
       const rawMetadata = this.extractRawTTMLMetadata(content, requestInfo, responseInfo, classification);
+      const contentId = rawMetadata.nttmUuid ? `uuid:${rawMetadata.nttmUuid}` : `body:${rawMetadata.bodyHash}`;
       requestInfo.ttmlLanguage = language;
       requestInfo.rawTtmlMetadata = rawMetadata;
       requestInfo.responseTimeEvidence = responseTimeEvidence;
 
       // 生成包含正確語言的 cacheKey（使用 request-level 解析的 videoId 或 URL）
       const resolvedVideoId = requestInfo.derivedSubtitleVideo?.videoId || null;
-      const cacheKey = this.generateCacheKeyWithLanguage(requestInfo.url, language, requestInfo.pageUrl, resolvedVideoId);
+      const baseKey = this.generateCacheKeyWithLanguage(requestInfo.url, language, requestInfo.pageUrl, resolvedVideoId);
+      const prefetchScope = requestInfo.prefetchPending ? this.createBodyHash(requestInfo.url) :
+        requestInfo.attributedViewableId ?? resolvedVideoId;
+      const cacheKey = baseKey && requestInfo.attributionCandidateGeneration != null ?
+        `${language}_${resolvedVideoId}_${requestInfo.attributionCandidateGeneration}_${prefetchScope}_${encodeURIComponent(contentId)}` : baseKey;
 
       // 如果無法生成有效的緩存鍵（例如預覽影片），則跳過緩存
       if (!cacheKey) {
@@ -1405,30 +1677,48 @@
         sessionSelectionConfidence: requestInfo.sessionSelectionConfidenceAtRequest,
         currentTrack: requestInfo.currentTrackAtRequest,
         derivedSubtitleVideo: requestInfo.derivedSubtitleVideo,
+        attributedViewableId: requestInfo.attributedViewableId || null,
+        attributionSource: requestInfo.attributionSource || null,
         rawMetadata,
         requestUrl: requestInfo.url,
         pageUrl: requestInfo.pageUrl
       });
 
-      // 緩存 raw TTML（混合策略：既緩存又通知）
-      if (!this.interceptedTTMLs.has(cacheKey)) {
-        this.evictOldTTMLEntries(1);
+      // 同一內容可能在不同播放情境取得；不能拿預載的請求證據蓋掉新集自己的 live 請求。
+      const canDedupeByContent = !requestInfo.prefetchPending &&
+        (Boolean(rawMetadata.nttmUuid) || Boolean(requestInfo.attributedViewableId));
+      const evidenceKey = JSON.stringify([
+        contentId, language, requestInfo.attributedViewableId ?? resolvedVideoId,
+        requestInfo.pageUrlVideoIdAtRequest, requestInfo.sessionIdAtRequest,
+        requestInfo.attributionCandidateGeneration ?? null,
+        (requestInfo.attributedTrack ?? requestInfo.currentTrackAtRequest)?.trackId
+      ]);
+      const existingCacheKey = canDedupeByContent ? this.contentIdToCacheKey.get(evidenceKey) : null;
+      const resolvedCacheKey = existingCacheKey || cacheKey;
+      if (existingCacheKey) {
+        this.prefetchStats.contentDedupedCount += 1;
       }
-      this.interceptedTTMLs.set(cacheKey, {
+      if (!this.interceptedTTMLs.has(resolvedCacheKey)) this.evictOldTTMLEntries(1);
+      for (const [indexedEvidenceKey, indexedCacheKey] of this.contentIdToCacheKey.entries()) {
+        if (indexedCacheKey === resolvedCacheKey && indexedEvidenceKey !== evidenceKey) {
+          this.contentIdToCacheKey.delete(indexedEvidenceKey);
+        }
+      }
+      if (canDedupeByContent) this.contentIdToCacheKey.set(evidenceKey, resolvedCacheKey);
+      this.interceptedTTMLs.set(resolvedCacheKey, {
         rawContent: content,
-        requestInfo: requestInfo,
+        requestInfo,
         rawMetadata,
         metadata: rawMetadata,
-        language: language,
+        language,
         timestamp: Date.now()
       });
-      if (!this.interceptedTTMLs.has(cacheKey)) return;
 
       // 通知後續模組（即使沒人接收也沒關係）
       this.notifyRawTTMLIntercepted({
-        cacheKey: cacheKey,
+        cacheKey: resolvedCacheKey,
         rawContent: content,
-        requestInfo: requestInfo,
+        requestInfo,
         rawMetadata,
         metadata: rawMetadata,
         language: language
@@ -1482,6 +1772,8 @@
         sessionSelectionConfidence: data.requestInfo?.sessionSelectionConfidenceAtRequest,
         currentTrack: data.requestInfo?.currentTrackAtRequest,
         derivedSubtitleVideo: data.requestInfo?.derivedSubtitleVideo,
+        attributedViewableId: data.requestInfo?.attributedViewableId || null,
+        attributionSource: data.requestInfo?.attributionSource || null,
         rawMetadata: data.rawMetadata || data.metadata || data.requestInfo?.rawTtmlMetadata || null,
         requestUrl: data.requestInfo?.url
       });
@@ -1525,7 +1817,12 @@
      */
     getAllInterceptedTTML() {
       const result = {};
+      let playbackSnapshot;
       for (const [key, value] of this.interceptedTTMLs.entries()) {
+        if (value.requestInfo.prefetchPending && this.prefetchCandidate) {
+          playbackSnapshot ??= this.getActivePlaybackSnapshot();
+          this.resolvePrefetchAttribution(value.requestInfo, playbackSnapshot);
+        }
         result[key] = value;
       }
       return result;
@@ -1552,16 +1849,26 @@
           selectedSessionReasonAtRequest: value.requestInfo?.selectedSessionReasonAtRequest || null,
           sessionSelectionConfidenceAtRequest: value.requestInfo?.sessionSelectionConfidenceAtRequest || null,
           currentTrackAtRequest: value.requestInfo?.currentTrackAtRequest || null,
-          derivedSubtitleVideo: value.requestInfo?.derivedSubtitleVideo || null
+          derivedSubtitleVideo: value.requestInfo?.derivedSubtitleVideo || null,
+          attributedViewableId: value.requestInfo?.attributedViewableId || null,
+          prefetchPending: value.requestInfo?.prefetchPending === true,
+          attributionSource: value.requestInfo?.attributionSource || null,
+          attributionEvidence: value.requestInfo?.attributionEvidence || null
         }
       }));
 
+      const candidate = this.prefetchCandidate;
       return {
         playback: this.getActivePlaybackSnapshot(),
         latestManifestVideoId: this.latestManifestVideoId, // legacy 診斷用
         latestManifestEvidence: this.latestManifestEvidence, // manifest encrypted wrapper 狀態
         manifestMappingAvailable: !!(this.latestManifestEvidence && this.latestManifestEvidence.mappingAvailable),
         manifestEncrypted: !!(this.latestManifestEvidence && this.latestManifestEvidence.manifestEncrypted),
+        prefetch: {
+          candidate: candidate ? { ...candidate } : null,
+          active: !!candidate && Date.now() <= candidate.expiresAt,
+          stats: { ...this.prefetchStats }
+        },
         interceptedTTMLCacheKeys: Array.from(this.interceptedTTMLs.keys()),
         interceptedSubtitleCacheKeys: Array.from(this.interceptedSubtitles.keys()),
         interceptedTTMLCount: this.interceptedTTMLs.size,
@@ -1583,6 +1890,9 @@
         const toDelete = entries.slice(0, this.interceptedTTMLs.size + reserve - MAX_SIZE);
         for (const entry of toDelete) {
           this.interceptedTTMLs.delete(entry.key);
+          for (const [contentId, cacheKey] of this.contentIdToCacheKey.entries()) {
+            if (cacheKey === entry.key) this.contentIdToCacheKey.delete(contentId);
+          }
         }
       }
     }
@@ -1593,6 +1903,8 @@
     clearCache() {
       this.interceptedSubtitles.clear();
       this.interceptedTTMLs.clear();
+      this.contentIdToCacheKey.clear();
+      this.prefetchCandidate = null;
       debugLog('字幕快取已清除');
     }
   }
@@ -2648,6 +2960,7 @@
   window.addEventListener('messageToContentScript', (event) => {
     if (event.detail?.message?.type === 'VIDEO_ID_CHANGED') {
       const { oldVideoId, newVideoId } = event.detail.message;
+      subtitleInterceptor.handleRouteVideoChange(oldVideoId, newVideoId);
       subtitleInterceptor.recordDebugEvent('VIDEO_ID_CHANGED', {
         oldVideoId,
         newVideoId

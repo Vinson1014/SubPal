@@ -457,10 +457,12 @@ async function createTTMLHarness({
         context: { ...context }, reason: 'fixture-context-change'
       }));
     },
-    capture({ videoId, language, text, requestTime, trackId }) {
-      const cacheKey = `${language}_${videoId}_fixture_${trackId || 'track'}`;
+    capture({ videoId, language, text, requestTime, trackId, attribution, keySuffix, sessionVideoId }) {
+      const cacheKey = `${language}_${videoId}_fixture_${trackId || 'track'}${keySuffix ? `_${keySuffix}` : ''}`;
       const requestInfo = createRequestInfo(videoId, language, requestTime);
+      if (sessionVideoId) requestInfo.sessionIdAtRequest = `watch-${sessionVideoId}`;
       if (trackId !== undefined) requestInfo.currentTrackAtRequest.trackId = trackId;
+      if (attribution) Object.assign(requestInfo, attribution);
       const event = vm.runInContext(`(${JSON.stringify({
         cacheKey,
         rawContent: text,
@@ -477,9 +479,11 @@ async function createTTMLHarness({
     async reloadCurrentContext() {
       await interceptor.checkExistingCache();
     },
-    switchPlayback(videoId) {
+    switchPlayback(videoId, { keepSession = false } = {}) {
       const oldVideoId = context.videoId;
-      context = createPlaybackContext(videoId, context.epoch + 1);
+      const nextContext = createPlaybackContext(videoId, context.epoch + 1);
+      if (keepSession) nextContext.sessionId = context.sessionId;
+      context = nextContext;
       if (manager) {
         messaging.namespace.dispatchInternalEvent({ type: 'VIDEO_ID_CHANGED', oldVideoId, newVideoId: videoId });
       } else {
@@ -552,18 +556,20 @@ async function createTTMLHarness({
   };
 }
 
-function captureActiveEpisode(harness, videoId, label, requestTime) {
+function captureActiveEpisode(harness, videoId, label, requestTime, sessionVideoId) {
   const secondaryCacheKey = harness.capture({
     videoId,
     language: 'en',
     text: `${label} secondary`,
-    requestTime
+    requestTime,
+    sessionVideoId
   });
   const primaryCacheKey = harness.capture({
     videoId,
     language: 'zh-Hant',
     text: `${label} primary`,
-    requestTime
+    requestTime,
+    sessionVideoId
   });
   return { primaryCacheKey, secondaryCacheKey };
 }
@@ -3435,4 +3441,265 @@ test('Given an interceptor render generation When it emits a subtitle Then the p
   });
 
   assert.equal(subtitle.renderGeneration, 3);
+});
+
+const prefetchAttribution = (viewableId, code = 'zh-Hant', trackId = code === 'en' ? 'en-track' : 'zh-track') => ({
+  attributedViewableId: viewableId,
+  attributionSource: 'manifest-prefetch',
+  attributionEvidence: 'track-directory-url',
+  attributedTrack: { code, trackId },
+  attributionCandidateGeneration: 1
+});
+
+test('Given episode A active and episode B TTML attributed by manifest prefetch When raw B arrives Then B is retained and A slots stay unchanged', async () => {
+  const harness = await createTTMLHarness();
+  const activeA = captureActiveEpisode(harness, 'episode-A', 'A');
+  harness.render();
+
+  const prefetchedB = harness.capture({
+    videoId: 'episode-A',
+    language: 'zh-Hant',
+    text: 'B primary',
+    attribution: prefetchAttribution('episode-B'),
+    keySuffix: 'prefetch'
+  });
+  harness.render();
+
+  assert.equal((await harness.readPageRawCacheKeys()).includes(prefetchedB), true);
+  assert.equal(harness.readiness().primary.cacheKey, activeA.primaryCacheKey);
+  assert.deepEqual(harness.render(), { primaryText: 'A primary', secondaryText: 'A secondary', secondaryLanguage: 'en' });
+  assert.equal(harness.interceptor().interceptedSubtitles.has(prefetchedB), false);
+  assert.equal(harness.interceptor().transitionMetrics.blockedWrongViewablePromotionCount, 0);
+});
+
+test('Given E1-keyed TTML attributed to episode B When PlaybackContext becomes B Then B is re-indexed and promoted as primary', async () => {
+  const harness = await createTTMLHarness();
+  captureActiveEpisode(harness, 'episode-A', 'A');
+  const prefetchedB = harness.capture({
+    videoId: 'episode-A',
+    language: 'zh-Hant',
+    text: 'B primary',
+    attribution: prefetchAttribution('episode-B'),
+    keySuffix: 'prefetch'
+  });
+
+  harness.switchPlayback('episode-B', { keepSession: true });
+  await harness.reloadCurrentContext();
+
+  assert.deepEqual(harness.render(), { primaryText: 'B primary', secondaryText: '', secondaryLanguage: 'en' });
+  assert.equal(harness.readiness().primary.cacheKey, prefetchedB);
+  assert.equal(harness.interceptor().primarySubtitleMeta.attributionSource, 'manifest-prefetch');
+  assert.equal(harness.interceptor().primarySubtitleMeta.attributedViewableId, 'episode-B');
+  assert.equal(harness.interceptor().transitionMetrics.attributedPromotionCount, 1);
+});
+
+test('Given episode B active and episode C TTML attributed to episode C arrives with a B-keyed cache key Then C cannot enter a B slot', async () => {
+  const harness = await createTTMLHarness();
+  harness.switchPlayback('episode-B', { keepSession: true });
+  const activeB = captureActiveEpisode(harness, 'episode-B', 'B', undefined, 'episode-A');
+  harness.render();
+
+  const prefetchedC = harness.capture({
+    videoId: 'episode-B',
+    language: 'zh-Hant',
+    text: 'C primary',
+    sessionVideoId: 'episode-A',
+    attribution: prefetchAttribution('episode-C'),
+    keySuffix: 'prefetch'
+  });
+  harness.render();
+
+  assert.equal((await harness.readPageRawCacheKeys()).includes(prefetchedC), true);
+  assert.equal(harness.readiness().primary.cacheKey, activeB.primaryCacheKey);
+  assert.deepEqual(harness.render(), { primaryText: 'B primary', secondaryText: 'B secondary', secondaryLanguage: 'en' });
+  const gate = harness.interceptor().evaluateSubtitleGate(prefetchedC, {
+    ...createRequestInfo('episode-B', 'zh-Hant'),
+    ...prefetchAttribution('episode-C')
+  });
+  assert.equal(gate.accepted, false);
+  assert.equal(gate.reason, 'attributed-viewable-mismatch');
+});
+
+test('Given C TTML was prefetched during B When PlaybackContext becomes C Then the same entry becomes usable', async () => {
+  const harness = await createTTMLHarness();
+  harness.switchPlayback('episode-B', { keepSession: true });
+  captureActiveEpisode(harness, 'episode-B', 'B', undefined, 'episode-A');
+  const prefetchedC = harness.capture({
+    videoId: 'episode-B',
+    language: 'zh-Hant',
+    text: 'C primary',
+    sessionVideoId: 'episode-A',
+    attribution: prefetchAttribution('episode-C'),
+    keySuffix: 'prefetch'
+  });
+
+  harness.switchPlayback('episode-C', { keepSession: true });
+  await harness.reloadCurrentContext();
+
+  assert.equal(harness.readiness().primary.cacheKey, prefetchedC);
+  assert.deepEqual(harness.render(), { primaryText: 'C primary', secondaryText: '', secondaryLanguage: 'en' });
+});
+
+test('Given English secondary TTML attributed to episode B When PlaybackContext becomes B Then secondary is ready from cache without a new interception', async () => {
+  const harness = await createTTMLHarness();
+  const interceptor = harness.interceptor();
+  const activeA = captureActiveEpisode(harness, 'episode-A', 'A');
+  const prefetchedSecondary = harness.capture({
+    videoId: 'episode-A',
+    language: 'en',
+    text: 'B secondary',
+    attribution: prefetchAttribution('episode-B', 'en'),
+    keySuffix: 'prefetch'
+  });
+  assert.equal(harness.readiness().secondary.cacheKey, activeA.secondaryCacheKey);
+
+  harness.switchPlayback('episode-B', { keepSession: true });
+  await harness.reloadCurrentContext();
+
+  assert.equal(harness.readiness().secondary.ready, true);
+  assert.equal(harness.readiness().secondary.cacheKey, prefetchedSecondary);
+  assert.equal(interceptor.secondarySubtitleMeta.attributionSource, 'manifest-prefetch');
+
+  // primary 換集後才抵達時，secondary 不應因等待新 TTML 而消失。
+  harness.capture({ videoId: 'episode-B', language: 'zh-Hant', text: 'B primary', sessionVideoId: 'episode-A' });
+  assert.deepEqual(harness.render(), { primaryText: 'B primary', secondaryText: 'B secondary', secondaryLanguage: 'en' });
+});
+
+test('Given E2-keyed TTML attributed to episode B When cleanupOldVideoCache runs for B Then the entry and active slot survive', async () => {
+  const harness = await createTTMLHarness();
+  const interceptor = harness.interceptor();
+  const prefetchedB = harness.capture({
+    videoId: 'episode-A',
+    language: 'zh-Hant',
+    text: 'B primary',
+    attribution: prefetchAttribution('episode-B'),
+    keySuffix: 'prefetch'
+  });
+
+  harness.switchPlayback('episode-B', { keepSession: true });
+  await harness.reloadCurrentContext();
+  harness.render();
+  assert.equal(interceptor.primarySubtitleMeta.cacheKey, prefetchedB);
+
+  interceptor.cleanupOldVideoCache('episode-B');
+  assert.equal(interceptor.interceptedSubtitles.has(prefetchedB), true);
+  assert.equal(interceptor.primarySubtitleMeta.cacheKey, prefetchedB);
+  assert.equal(harness.render().primaryText, 'B primary');
+});
+
+test('Given prefetch attribution points to another viewable When the promotion guard runs Then it rejects even if the target slot is empty', async () => {
+  const harness = await createTTMLHarness();
+  const interceptor = harness.interceptor();
+  interceptor.primarySubtitles = [];
+  interceptor.primarySubtitleMeta = null;
+
+  const promotion = interceptor.shouldPromoteParsedTTMLToActiveSlot('zh-Hant', [{ startTime: 0, endTime: 1, text: 'x' }], {
+    cacheKey: 'zh-Hant_episode-A_fixture_track',
+    requestInfo: prefetchAttribution('episode-B'),
+    gate: { currentVideoId: 'episode-A' }
+  }, 'primary');
+
+  assert.deepEqual(JSON.parse(JSON.stringify(promotion)), {
+    promote: false,
+    reason: 'attributed-viewable-mismatch',
+    existingSlotCacheKey: null
+  });
+  assert.equal(interceptor.transitionMetrics.blockedWrongViewablePromotionCount, 1);
+});
+
+test('Given manifest prefetch attribution is absent When a stale cache key arrives Then the existing video mismatch gate still rejects it', async () => {
+  const harness = await createTTMLHarness();
+  harness.switchPlayback('episode-B', { keepSession: true });
+  harness.capture({ videoId: 'episode-A', language: 'zh-Hant', text: 'A primary' });
+
+  assert.equal(harness.readiness().primary.ready, false);
+  assert.equal(harness.interceptor().primarySubtitleMeta, null);
+  const gate = harness.interceptor().evaluateSubtitleGate('zh-Hant_episode-A_fixture_track', createRequestInfo('episode-A', 'zh-Hant'));
+  assert.equal(gate.accepted, false);
+  assert.equal(gate.reason, 'evidence-video-mismatch');
+});
+
+test('Given attributed TTML came from a different watch session When PlaybackContext changes without that session Then the strict session gate still rejects it', async () => {
+  const harness = await createTTMLHarness();
+  harness.switchPlayback('episode-A', { keepSession: true });
+  const prefetchedB = harness.capture({
+    videoId: 'episode-A',
+    language: 'zh-Hant',
+    text: 'B primary',
+    attribution: prefetchAttribution('episode-B'),
+    keySuffix: 'prefetch'
+  });
+
+  // 手動換集若建立新 watch session，attribution 不能繞過 session 檢查。
+  harness.switchPlayback('episode-B');
+  await harness.reloadCurrentContext();
+
+  assert.equal(harness.readiness().primary.ready, false);
+  assert.equal(harness.interceptor().primarySubtitleMeta, null);
+  const gate = harness.interceptor().evaluateSubtitleGate(prefetchedB, {
+    ...createRequestInfo('episode-A', 'zh-Hant'),
+    ...prefetchAttribution('episode-B')
+  });
+  assert.equal(gate.accepted, false);
+  assert.equal(gate.reason, 'request-session-mismatch');
+});
+
+test('A fresh live capture in a new watch session is accepted after the stale prefetch is rejected', async () => {
+  const harness = await createTTMLHarness();
+  harness.switchPlayback('episode-B', { keepSession: true });
+  harness.capture({
+    videoId: 'episode-B',
+    language: 'zh-Hant',
+    text: 'C primary',
+    attribution: prefetchAttribution('episode-C'),
+    sessionVideoId: 'episode-A',
+    keySuffix: 'prefetch'
+  });
+
+  harness.switchPlayback('episode-C');
+  await harness.reloadCurrentContext();
+  assert.equal(harness.readiness().primary.ready, false);
+
+  const liveC = harness.capture({ videoId: 'episode-C', language: 'zh-Hant', text: 'C primary' });
+  assert.equal(harness.readiness().primary.ready, true);
+  assert.equal(harness.readiness().primary.cacheKey, liveC);
+  assert.deepEqual(harness.render(), { primaryText: 'C primary', secondaryText: '', secondaryLanguage: 'en' });
+});
+
+test('An unresolved candidate cannot fill a slot even when its request-time evidence matches', async () => {
+  const harness = await createTTMLHarness();
+  const key = harness.capture({
+    videoId: 'episode-A', language: 'zh-Hant', text: 'Unknown primary',
+    attribution: { prefetchPending: true, prefetchTargetViewableId: 'episode-B' }
+  });
+  await harness.reloadCurrentContext();
+  assert.equal(harness.readiness().primary.ready, false);
+  const interceptor = harness.interceptor();
+  assert.equal(interceptor.interceptedSubtitles.has(key), false);
+
+  const requestInfo = {
+    ...createRequestInfo('episode-A', 'zh-Hant'),
+    prefetchPending: true,
+    prefetchTargetViewableId: 'episode-B',
+    attributionReason: 'native-dom-match',
+    overlapScore: 1
+  };
+  assert.equal(interceptor.evaluateSubtitleGate(key, { ...requestInfo, attributedVideoId: 'episode-A' }).accepted, false);
+  harness.switchPlayback('episode-B', { keepSession: true });
+  assert.equal(interceptor.evaluateSubtitleGate(key, { ...requestInfo, attributedVideoId: 'episode-B' }).reason,
+    'accepted-native-dom-match');
+  harness.switchPlayback('episode-B');
+  assert.equal(interceptor.evaluateSubtitleGate(key, { ...requestInfo, attributedVideoId: 'episode-B' }).accepted,
+    false);
+});
+
+test('Verified prefetch honors the selected secondary track even when another track shares its language', async () => {
+  const harness = await createTTMLHarness();
+  harness.capture({
+    videoId: 'episode-A', language: 'en', text: 'Unselected caption track',
+    attribution: prefetchAttribution('episode-B', 'en', 'another-en-track'), keySuffix: 'other',
+  });
+  harness.switchPlayback('episode-B', { keepSession: true });
+  await harness.reloadCurrentContext();
+  assert.equal(harness.readiness().secondary.ready, false);
 });
