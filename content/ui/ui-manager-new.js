@@ -1331,7 +1331,7 @@ class UIManager {
   }
 
   handleAcquisitionFailureNotification(event) {
-    if (event?.reason === 'language-acquisition-failed' && event.slot === 'secondary') {
+    if (event?.reason === 'auto-secondary-retries-exhausted' && event.slot === 'secondary') {
       this.handleAutoSecondaryFailureNotification(event);
       return;
     }

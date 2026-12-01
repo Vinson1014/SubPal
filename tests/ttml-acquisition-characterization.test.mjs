@@ -2880,6 +2880,62 @@ test('auto original unknown, ambiguous and missing subtitles keep primary ready 
   }
 });
 
+test('auto secondary warns only after all retries fail, and stays quiet if the original audio appears on the next poll', async t => {
+  for (const recovers of [true, false]) {
+    await t.test(recovers ? 'cold audio list becomes ready' : 'audio list never exposes an original language', async t => {
+      const harness = await createTTMLHarness({ prepareSecondary: false });
+      t.after(() => harness.stop());
+      const interceptor = harness.interceptor();
+      const view = await harness.connectNativeVisibilityUi({ dualSubtitleEnabled: true });
+      await harness.changeContext({ videoId: '12345678', sessionId: 'watch-12345678' });
+      interceptor.applyConfiguredSecondaryLanguage('auto');
+      let audioTracks = recovers ? [] : [{ bcp47: 'en', isNative: false }];
+      const page = createPrivatePlaybackPage({
+        context: harness.readiness().context,
+        tracks: [],
+        startingTrack: null,
+        readAudioTracks: () => audioTracks
+      });
+      const getAudioListRevision = async () => {
+        const result = await page.perform('context-snapshot');
+        assert.equal(result.ok, true, result.error?.code);
+        return result.value.playback.trackListRevision;
+      };
+      harness.setPlaybackResult('original-language', ({ expected }) => page.perform('original-language', {}, expected));
+      await interceptor.ensureSecondaryLanguageAvailableOnce('startup');
+      assert.deepEqual(view.toasts, [], 'an initial empty or unready list must not warn');
+      captureActiveEpisode(harness, '12345678', 'warm');
+      await harness.poll();
+      assert.deepEqual(view.toasts, []);
+
+      if (recovers) {
+        assert.equal(await getAudioListRevision(), null);
+        for (let tick = 0; tick < 4; tick += 1) await harness.poll();
+        assert.deepEqual(view.toasts, [], 'an empty list must not spend the failure budget');
+        assert.equal(harness.readiness().secondary.resolution.status, 'resolving');
+        audioTracks = [{ bcp47: 'en', isNative: true }];
+      }
+      await harness.poll();
+      await harness.poll();
+      if (recovers) {
+        assert.equal(harness.readiness().secondary.ready, true);
+        assert.deepEqual(view.toasts, []);
+        const readyTracks = audioTracks;
+        const revision = await getAudioListRevision();
+        assert.ok(Number.isSafeInteger(revision));
+        audioTracks = [];
+        assert.equal(await getAudioListRevision(), null);
+        audioTracks = readyTracks;
+        assert.equal(await getAudioListRevision(), revision, 'a transient empty list must not invalidate the ready revision');
+      } else {
+        assert.equal(harness.readiness().secondary.ready, false);
+        assert.equal(view.toasts.length, 1);
+        assert.match(view.toasts[0], /無法判斷原始語言/);
+      }
+    });
+  }
+});
+
 test('primary TTML retries a cold audio list and promotes cached secondary before the next context poll', async t => {
   for (const firstReadPending of [false, true]) {
     await t.test(firstReadPending ? 'initial audio read still in flight' : 'initial audio read already returned empty', async t => {

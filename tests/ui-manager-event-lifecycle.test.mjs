@@ -145,7 +145,7 @@ test('auto secondary warnings distinguish failures, require dual auto, and dedup
   manager.showWarningToast = message => messages.push(message);
   const notify = (status, reason, language = 'ja-JP', overrides = {}) => {
     handlers.get('SUBTITLE_READINESS_CHANGED')({
-      reason: 'language-acquisition-failed', slot: 'secondary', failureReason: reason,
+      reason: 'auto-secondary-retries-exhausted', slot: 'secondary', failureReason: reason,
       readiness: { context: { videoId: 'A', epoch: 1 }, secondary: {
         configuredLanguage: 'auto', dualEnabled: true, language, originalLanguages: language ? [language] : [],
         resolution: { status, reason, ...(reason === 'parse-empty' ? { failureKind: 'acquisition-failed' } : {}) },
@@ -168,11 +168,11 @@ test('auto secondary warnings distinguish failures, require dual auto, and dedup
   assert.match(messages[2], /多種原始語言.*da/);
   assert.match(messages[3], /原始語言解析失敗/);
   assert.match(messages[4], /字幕取得失敗.*da/);
-  handlers.get('SUBTITLE_READINESS_CHANGED')({ reason: 'language-acquisition-failed', slot: 'secondary',
+  handlers.get('SUBTITLE_READINESS_CHANGED')({ reason: 'auto-secondary-retries-exhausted', slot: 'secondary',
     readiness: { context: { videoId: 'A', epoch: 2 }, secondary: { configuredLanguage: 'auto', dualEnabled: true,
       language: 'ja', resolution: { status: 'missing', reason: 'no-eligible-secondary-track' } } } });
   assert.equal(messages.length, 5);
-  handlers.get('SUBTITLE_READINESS_CHANGED')({ reason: 'language-acquisition-failed', slot: 'secondary',
+  handlers.get('SUBTITLE_READINESS_CHANGED')({ reason: 'auto-secondary-retries-exhausted', slot: 'secondary',
     readiness: { context: { videoId: 'B', epoch: 3 }, secondary: { configuredLanguage: 'auto', dualEnabled: true,
       language: 'ja', resolution: { status: 'missing', reason: 'no-eligible-secondary-track' } } } });
   assert.equal(messages.length, 6);
@@ -190,7 +190,7 @@ test('ready auto original or manual-fallback same-track suppression never warns 
   const messages = [];
   manager.showWarningToast = message => messages.push(message);
   const notify = (epoch, status, reason, originalLanguages = ['en']) => handlers.get('SUBTITLE_READINESS_CHANGED')({
-    reason: 'language-acquisition-failed', slot: 'secondary', failureReason: reason,
+    reason: 'auto-secondary-retries-exhausted', slot: 'secondary', failureReason: reason,
     readiness: { context: { videoId: 'A', epoch }, secondary: {
       configuredLanguage: 'auto', dualEnabled: true, language: 'en', originalLanguages,
       ready: false, missingReason: reason, resolution: { status, reason }

@@ -25,6 +25,7 @@ const NATIVE_SUBTITLE_TEXT_SELECTOR = '.player-timedtext-text-container';
 const SECONDARY_DOM_SAMPLE_INTERVAL_MS = 250;
 const SECONDARY_DOM_SAMPLE_WINDOW_MS = 3000;
 const SECONDARY_DOM_COOLDOWN_MS = 60000;
+const MAX_AUTO_SECONDARY_ATTEMPTS = 3;
 
 class SubtitleInterceptor {
   constructor() {
@@ -1641,7 +1642,7 @@ class SubtitleInterceptor {
     const retryAudioList = options.retryAudioListOnPrimaryReady && !record.retriedAudioListOnPrimaryReady &&
       record.result?.reason === 'audio-track-list-not-ready' && this.isPrimarySubtitleSlotReady(this.primaryLanguage, context);
     if (record.result && (record.result.success || (!options.retryAuto && !retryAudioList) ||
-        record.attempts >= 3)) {
+        record.attempts >= MAX_AUTO_SECONDARY_ATTEMPTS)) {
       const resolution = this._originalLanguageResolution;
       if (resolution && !resolution.pending && !this.isOriginalLanguageResolutionCurrent(resolution)) {
         // 新 invocation 才能重新授權同 context 的完成資料；publisher／舊 pending snapshot 不可代勞。
@@ -1661,7 +1662,7 @@ class SubtitleInterceptor {
       this._secondaryTrackSelection = null;
     }
     record.attempts += 1;
-    this.recordDebugEvent('AUTO_SECONDARY_ATTEMPT', { attempt: record.attempts, maxAttempts: 3, reason, context });
+    this.recordDebugEvent('AUTO_SECONDARY_ATTEMPT', { attempt: record.attempts, maxAttempts: MAX_AUTO_SECONDARY_ATTEMPTS, reason, context });
     const run = async () => {
       const result = await this.acquireSecondaryLanguageOnce(reason, options);
       if (this._autoSecondaryRetry !== record || !this.dualSubtitleEnabled ||
@@ -1682,8 +1683,14 @@ class SubtitleInterceptor {
       record.result = result;
       if (!result.success) {
         this.setLanguageAcquisitionResult('secondary', result);
+        const exhausted = record.attempts >= MAX_AUTO_SECONDARY_ATTEMPTS;
         this.recordDebugEvent('AUTO_SECONDARY_ATTEMPT_FAILED', {
-          attempt: record.attempts, exhausted: record.attempts >= 3, failureReason: result.reason
+          attempt: record.attempts, exhausted, failureReason: result.reason
+        });
+        // 初次播放器快照可能還沒有原音軌或字幕清單，等既有補試都失敗才提醒。
+        if (exhausted) this.dispatchSubtitleReadinessChanged('auto-secondary-retries-exhausted', {
+          slot: 'secondary',
+          failureReason: result.reason
         });
       }
       return result;
