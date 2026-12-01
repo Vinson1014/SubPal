@@ -55,9 +55,10 @@ class UIManager {
     this.acquisitionToastKeys = new Set();
     this.autoSecondaryToastKeys = new Set();
     
-    // 備援通知狀態機（fallback/recovery toast 控制）
+    // 單句顯示與整軌 readiness 分開；單句過期時不保留隱藏原生字幕的權限。
+    this.nativeFallbackDisplay = null;
+    this.nativeFallbackAttempt = null;
     this.recoveryNotificationState = null;
-    this._pendingRecoveryIsTransition = false;
 
     // 懸停事件管理
     this.hoverEventHandlers = null;
@@ -174,6 +175,8 @@ class UIManager {
     if (renderGeneration !== this._renderGeneration) {
       return;
     }
+    // 次要字幕單獨顯示時仍需沿用當前已確認的主要軌交接，避免舊快照覆蓋原生備援。
+    if (!subtitleData.text && !this._latestRenderReadiness?.canHideNativeSubtitles) return;
 
     this.syncNativeSubtitleVisibilityForSubtitle(subtitleData, 'show-subtitle');
     
@@ -184,7 +187,7 @@ class UIManager {
       
       // 處理字幕替換（如果啟用）
       let processedSubtitle = subtitleData;
-      if (this.subtitleReplacer && this.subtitleReplacer.isInitialized) {
+      if (subtitleData.text && this.subtitleReplacer?.isInitialized) {
         const replacementRenderGeneration = this._renderGeneration;
         try {
           const replacedSubtitle = await this.subtitleReplacer.processSubtitle(
@@ -249,12 +252,22 @@ class UIManager {
       if (this.subtitleDisplay.show(processedSubtitle) !== true) {
         return;
       }
+      this.releaseNativeFallbackDisplay();
       this.currentSourceSubtitle = sourceSubtitle;
       this.currentSubtitleGeneration = renderGeneration;
       this.currentSubtitle = processedSubtitle;
 
+      // 只有第二行時沒有可替換或互動的主要字幕；仍維持字幕避讓。
+      if (!processedSubtitle.text) {
+        this.interactionPanel.hide();
+        this.clearSubtitleHoverEvents();
+        this.uiAvoidanceHandler?.handleControlBarChange?.();
+        return;
+      }
+
       // 同步確認成功，讓原生字幕在同一輪渲染中隱藏，不等下一個 cue 或投票查詢。
-      if (processedSubtitle.mode === 'intercept' && processedSubtitle.text) {
+      if (processedSubtitle.mode === 'intercept') {
+        this.resetNativeFallbackExposure();
         dispatchInternalEvent({
           type: 'SUBTITLE_RENDERED',
           source: 'ui-manager',
@@ -360,6 +373,8 @@ class UIManager {
     // 隱藏字幕和交互面板
     this.subtitleDisplay.hide();
     this.interactionPanel.hide();
+    if (this.releaseNativeFallbackDisplay()) this.showNativeSubtitles('native-fallback-cue-ended');
+    if (this.recoveryNotificationState) this.recoveryNotificationState.previousTimestamp = null;
     
     // 清理懸停事件
     this.clearSubtitleHoverEvents();
@@ -581,7 +596,6 @@ class UIManager {
       }
       this._latestRenderReadiness = event.readiness?.renderReadiness || null;
       this.syncNativeSubtitleVisibility(event.readiness?.renderReadiness, event.reason || 'subtitle-readiness-changed');
-      this.handleFallbackNotification(event);
       if (event.slot === 'secondary') this.handleAcquisitionFailureNotification(event);
     }));
 
@@ -589,9 +603,8 @@ class UIManager {
       this.handleSubtitleRenderReset(event);
     }));
 
-    // 監聽 primary discovery DOM sample 檢測事件
-    this.internalEventDisposers.push(registerInternalEventHandler('PRIMARY_DISCOVERY_DOM_SAMPLE_DETECTED', (event) => {
-      this.handleDomSampleDetected(event);
+    this.internalEventDisposers.push(registerInternalEventHandler('PRIMARY_NATIVE_CUE', (event) => {
+      this.handleNativeFallbackCue(event);
     }));
 
     this.internalEventDisposers.push(registerInternalEventHandler('VIDEO_ID_CHANGED', (event) => {
@@ -613,9 +626,7 @@ class UIManager {
     const generation = ++this._componentGeneration;
     this._componentReinitializationPromise = Promise.resolve().then(async () => {
       this.isInitialized = false;
-      this.clearRecoveryNotificationTimers();
       this.recoveryNotificationState = null;
-      this._pendingRecoveryIsTransition = false;
       this.showNativeSubtitles('video-id-changing');
       this.acquisitionToastKeys.clear();
       this.cleanupVideoComponents();
@@ -635,11 +646,6 @@ class UIManager {
       this.isInitialized = true;
 
       const completedEvent = this._pendingVideoChangeEvent;
-      if (completedEvent.oldVideoId && completedEvent.oldVideoId !== 'unknown' &&
-          completedEvent.newVideoId && completedEvent.newVideoId !== 'unknown') {
-        this._pendingRecoveryIsTransition = true;
-      }
-
       dispatchInternalEvent({
         type: 'UI_COMPONENTS_REINITIALIZED',
         reason: 'VIDEO_ID_CHANGED',
@@ -1251,7 +1257,7 @@ class UIManager {
         showSubmitButton: true,
         position: 'bottom'
       });
-      this.showNativeSubtitles('intercept-mode-primary-not-ready');
+      this.syncNativeSubtitleVisibility(this._latestRenderReadiness, 'intercept-mode-primary-not-ready');
     } else if (mode === 'dom') {
       // DOM 監聽模式：基本功能
       this.interactionPanel.configure({
@@ -1311,6 +1317,14 @@ class UIManager {
     if (renderReadiness.canHideNativeSubtitles) {
       this.hideNativeSubtitles(renderReadiness.nativeHideReason || reason);
       return;
+    }
+
+    if (this.currentSubtitle?.mode === 'intercept' && !this.currentSubtitle.text) this.hideSubtitle();
+
+    const { cue } = this.nativeFallbackDisplay || {};
+    if (cue) {
+      if (renderReadiness.playbackContextReady && renderReadiness.interceptModeActive && cue.isCurrent()) return;
+      this.hideSubtitle();
     }
 
     this.showNativeSubtitles(renderReadiness.nativeHideReason || renderReadiness.primaryMissingReason || reason);
@@ -1400,226 +1414,77 @@ class UIManager {
     });
   }
 
-  // ==================== 備援通知控制器 ====================
+  // ==================== 主要字幕單句備援 ====================
 
-  /**
-   * 判斷目前 renderReadiness 是否處於備援狀態
-   * 備援狀態定義：context ready + interceptor active + primary 未就緒 + 無法隱藏原生字幕
-   */
-  isFallbackActive(renderReadiness) {
-    if (!renderReadiness) return false;
-    return renderReadiness.interceptModeActive === true &&
-           renderReadiness.playbackContextReady === true &&
-           renderReadiness.primarySubtitleSlotReady === false &&
-           renderReadiness.canHideNativeSubtitles === false;
-  }
-
-  /**
-   * 判斷主要字幕是否已就緒（可直接使用或已可隱藏原生字幕）
-   */
-  isPrimaryReady(renderReadiness) {
-    if (!renderReadiness) return false;
-    return renderReadiness.primarySubtitleSlotReady === true ||
-           renderReadiness.canHideNativeSubtitles === true;
-  }
-
-  /**
-   * 確保 recoveryNotificationState 存在且符合目前的 context。
-   * 若 context 已變化，清除舊 timer 並建立新狀態。
-   */
-  ensureRecoveryNotificationState(contextId, videoId, epoch) {
-    if (this.recoveryNotificationState &&
-        this.recoveryNotificationState.contextId === contextId) {
-      return; // 同 context，沿用現有狀態
-    }
-
-    this.clearRecoveryNotificationTimers();
-    this.recoveryNotificationState = {
-      contextId,
-      videoId,
-      epoch,
-      isTransition: this._pendingRecoveryIsTransition || false,
-      lastReadiness: null,
-      initialFallbackTimer: null,
-      transitionFallbackTimer: null,
-      longRecoveryTimer: null,
-      initialFallbackShown: false,
-      transitionFallbackShown: false,
-      longRecoveryFailureShown: false,
-      domSampleDetected: false
-    };
-    this._pendingRecoveryIsTransition = false; // 消費轉場標記
-  }
-
-  /** 排程初始載入備援通知（8 秒後顯示） */
-  scheduleInitialFallbackNotice() {
-    const state = this.recoveryNotificationState;
-    if (!state) return;
-    if (state.initialFallbackTimer) return; // 已排程
-    if (state.initialFallbackShown) return; // 已顯示
-
-    state.initialFallbackTimer = setTimeout(() => {
-      // 重新檢查最新狀態
-      if (!this.isRecoveryStateStillValid(state)) return;
-      if (this.isPrimaryReady(state.lastReadiness?.renderReadiness)) return;
-      if (!this.isFallbackActive(state.lastReadiness?.renderReadiness)) return;
-
-      state.initialFallbackShown = true;
-      state.initialFallbackTimer = null;
-      this.showInfoToast('SubPal 正在嘗試取得字幕，目前暫時顯示 Netflix 原生字幕。', {
-        duration: 4000
-      });
-    }, 8000);
-  }
-
-  /** 排程轉場備援通知（3 秒後顯示） */
-  scheduleTransitionFallbackNotice() {
-    const state = this.recoveryNotificationState;
-    if (!state) return;
-    if (state.transitionFallbackTimer) return;
-    if (state.transitionFallbackShown) return;
-
-    state.transitionFallbackTimer = setTimeout(() => {
-      if (!this.isRecoveryStateStillValid(state)) return;
-      if (this.isPrimaryReady(state.lastReadiness?.renderReadiness)) return;
-      if (!this.isFallbackActive(state.lastReadiness?.renderReadiness)) return;
-
-      state.transitionFallbackShown = true;
-      state.transitionFallbackTimer = null;
-      this.showInfoToast('SubPal 正在重新同步本集字幕，目前暫時顯示 Netflix 原生字幕。', {
-        duration: 4000
-      });
-    }, 3000);
-  }
-
-  /** 排程長時間復原逾時通知（DOM sample 後 15 秒） */
-  scheduleLongRecoveryTimeout() {
-    const state = this.recoveryNotificationState;
-    if (!state) return;
-    if (state.longRecoveryTimer) return;
-    if (state.longRecoveryFailureShown) return;
-    if (!state.domSampleDetected) return; // 無 DOM sample 不啟動逾時
-
-    state.longRecoveryTimer = setTimeout(() => {
-      if (!this.isRecoveryStateStillValid(state)) return;
-      if (this.isPrimaryReady(state.lastReadiness?.renderReadiness)) return;
-      if (!this.isFallbackActive(state.lastReadiness?.renderReadiness)) return;
-
-      state.longRecoveryFailureShown = true;
-      state.longRecoveryTimer = null;
-      this.showInfoToast('SubPal 暫時無法同步本集字幕。你可以繼續使用 Netflix 原生字幕，或重新整理頁面讓 SubPal 重新攔截。', {
-        duration: 8000
-      });
-    }, 15000);
-  }
-
-  /**
-   * 確認 recovery state 的 context 仍與最新 context 一致，
-   * 且仍有 lastReadiness 供判斷（避免 timer callback 時 state 已 stale）
-   */
-  isRecoveryStateStillValid(state) {
-    if (!this.recoveryNotificationState) return false;
-    if (this.recoveryNotificationState !== state) return false;
-    if (!state.lastReadiness) return false;
+  releaseNativeFallbackDisplay() {
+    if (!this.nativeFallbackDisplay) return false;
+    this.nativeFallbackDisplay.observer.disconnect();
+    this.nativeFallbackDisplay = null;
     return true;
   }
 
-  /** 清除所有備援通知計時器 */
-  clearRecoveryNotificationTimers() {
+  handleNativeFallbackCue({ cue, timestamp, dualSubtitleEnabled }) {
+    if (!this.isInitialized || this._componentReinitializationPromise || this.currentMode === 'dom' ||
+        cue.generation !== this._renderGeneration || !cue.isCurrent()) return;
+
+    if (this.nativeFallbackDisplay?.cue === cue) return;
+    if (this.nativeFallbackDisplay || this.currentSubtitle) this.hideSubtitle();
+
+    if (cue.verifiedTrack && this.nativeFallbackAttempt !== cue) {
+      this.nativeFallbackAttempt = cue;
+      try {
+        // 暫時只套用字幕外觀。原生 cue 沒有可信的 TTML 起點，不建立替換／投票的 slot。
+        const rendered = this.subtitleDisplay.show({
+          text: cue.text,
+          position: cue.position,
+          mode: 'intercept',
+          isDualSubtitle: dualSubtitleEnabled,
+          dualSubtitleData: { primaryText: cue.text, secondaryText: '', isDualModeEnabled: dualSubtitleEnabled }
+        });
+        if (rendered === true) {
+          const observer = new MutationObserver(() => {
+            if (this.nativeFallbackDisplay?.cue === cue && !cue.isCurrent()) this.hideSubtitle();
+          });
+          // 在兩次 render tick 之間出現下一句時，立即撤銷舊 cue 的隱藏權。
+          const root = cue.node.closest?.('.player-timedtext')?.parentElement || cue.node.parentElement;
+          if (root) observer.observe(root, { subtree: true, childList: true, characterData: true });
+          this.nativeFallbackDisplay = { cue, observer };
+          this.hideNativeSubtitles('native-fallback-cue-rendered');
+          this.resetNativeFallbackExposure();
+          return;
+        }
+      } catch (error) {
+        this.hideSubtitle();
+        console.error('暫時顯示 Netflix 原生字幕句失敗:', error);
+      }
+    }
+
+    this.trackNativeFallbackExposure(cue.videoId, timestamp);
+  }
+
+  resetNativeFallbackExposure() {
+    if (this.recoveryNotificationState) {
+      this.recoveryNotificationState.previousTimestamp = null;
+      this.recoveryNotificationState.exposedSeconds = 0;
+    }
+  }
+
+  trackNativeFallbackExposure(videoId, timestamp) {
+    if (this.nativeSubtitleHidden) return;
+    if (this.recoveryNotificationState?.videoId !== videoId) {
+      this.recoveryNotificationState = { videoId, previousTimestamp: null, exposedSeconds: 0, shown: false };
+    }
     const state = this.recoveryNotificationState;
-    if (!state) return;
+    if (state.shown) return;
 
-    if (state.initialFallbackTimer) {
-      clearTimeout(state.initialFallbackTimer);
-      state.initialFallbackTimer = null;
+    const step = timestamp - (state.previousTimestamp ?? timestamp);
+    state.previousTimestamp = timestamp;
+    // 只累計有原生文字的連續播放取樣；停格、跳轉、無字幕的片段不算。
+    if (step > 0 && step <= 0.3) state.exposedSeconds += step;
+    if (state.exposedSeconds >= 5) {
+      state.shown = true;
+      this.showInfoToast('SubPal 尚未完成字幕同步，目前暫時顯示 Netflix 原生字幕。', { duration: 4000 });
     }
-    if (state.transitionFallbackTimer) {
-      clearTimeout(state.transitionFallbackTimer);
-      state.transitionFallbackTimer = null;
-    }
-    if (state.longRecoveryTimer) {
-      clearTimeout(state.longRecoveryTimer);
-      state.longRecoveryTimer = null;
-    }
-  }
-
-  /** 重置備援通知狀態 */
-  resetRecoveryNotificationState() {
-    this.clearRecoveryNotificationTimers();
-    this.recoveryNotificationState = null;
-    this._pendingRecoveryIsTransition = false;
-  }
-
-  /**
-   * 處理 SUBTITLE_READINESS_CHANGED 事件，驅動備援通知狀態機
-   */
-  handleFallbackNotification(event) {
-    const readiness = event.readiness;
-    if (!readiness) return;
-
-    const context = readiness.context;
-    const renderReadiness = readiness.renderReadiness;
-    if (!context || !renderReadiness) return;
-
-    const videoId = context.videoId;
-    const epoch = context.epoch;
-    if (!videoId || videoId === 'unknown' || context.state !== 'ready') {
-      // context 無效或尚未 ready：清除計時器但保留 state 供後續恢復
-      this.clearRecoveryNotificationTimers();
-      return;
-    }
-
-    const contextId = `${videoId}|${epoch}`;
-
-    // 確保狀態存在於正確的 context
-    this.ensureRecoveryNotificationState(contextId, videoId, epoch);
-
-    // 更新最新 readiness
-    const state = this.recoveryNotificationState;
-    state.lastReadiness = readiness;
-
-    // 復原成功檢查：primary ready 或 native 已可隱藏
-    if (this.isPrimaryReady(renderReadiness)) {
-      this.clearRecoveryNotificationTimers();
-      return;
-    }
-
-    // 非備援狀態：清除計時器
-    if (!this.isFallbackActive(renderReadiness)) {
-      this.clearRecoveryNotificationTimers();
-      return;
-    }
-
-    // 備援中：依據是否為轉場 context 排程對應 toast
-    if (state.isTransition) {
-      this.scheduleTransitionFallbackNotice();
-    } else {
-      this.scheduleInitialFallbackNotice();
-    }
-  }
-
-  /**
-   * 處理 PRIMARY_DISCOVERY_DOM_SAMPLE_DETECTED 事件
-   * 當第一個 DOM sample 被檢測到且備援仍活躍時，啟動 long recovery 逾時（15 秒）
-   */
-  handleDomSampleDetected(event) {
-    if (!this.recoveryNotificationState) return;
-
-    // 確認 event 的 context 與目前 notification state 一致
-    const videoId = event.videoId;
-    const epoch = event.epoch;
-    if (this.recoveryNotificationState.videoId !== videoId ||
-        this.recoveryNotificationState.epoch !== epoch) return;
-
-    // 確認備援仍活躍
-    const renderReadiness = this.recoveryNotificationState.lastReadiness?.renderReadiness;
-    if (!renderReadiness) return;
-    if (!this.isFallbackActive(renderReadiness)) return;
-    if (this.isPrimaryReady(renderReadiness)) return;
-
-    // 標記 DOM sample 已檢測並啟動 15 秒逾時
-    this.recoveryNotificationState.domSampleDetected = true;
-    this.scheduleLongRecoveryTimeout();
   }
 
   // 獲取當前狀態
@@ -1680,8 +1545,7 @@ class UIManager {
   cleanup() {
     this.log('清理 UI 管理器資源...');
     
-    // 清理備援通知計時器與轉場標記
-    this.resetRecoveryNotificationState();
+    this.recoveryNotificationState = null;
 
     this.disposeInternalEventHandlers();
     
@@ -1721,6 +1585,8 @@ class UIManager {
   }
 
   cleanupVideoComponents() {
+    if (this.releaseNativeFallbackDisplay()) this.showNativeSubtitles('native-fallback-cue-cleanup');
+    this.nativeFallbackAttempt = null;
     this.clearSubtitleHoverEvents();
 
     if (this.subtitleDisplay) {

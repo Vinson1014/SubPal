@@ -564,6 +564,10 @@ class InitializationManager {
       }
     });
 
+    const hasRenderableSubtitle = (subtitle) => subtitle?.text ||
+      (subtitle?.isDualSubtitle && subtitle.dualSubtitleData?.isDualModeEnabled &&
+        subtitle.dualSubtitleData.secondaryText);
+
     // 字幕檢測事件流
     subtitleCoordinator.onSubtitleDetected(async (subtitleData) => {
       const renderGeneration = subtitleData.renderGeneration ?? uiManager.renderGeneration;
@@ -583,7 +587,7 @@ class InitializationManager {
         uiManager.syncNativeSubtitleVisibilityForSubtitle(processedSubtitle, 'subtitle-detected');
 
         // 顯示字幕
-        if (processedSubtitle && processedSubtitle.text) {
+        if (hasRenderableSubtitle(processedSubtitle)) {
           await uiManager.showSubtitle(processedSubtitle);
         } else {
           uiManager.hideSubtitle();
@@ -597,7 +601,7 @@ class InitializationManager {
         }
 
         // 降級顯示原始字幕
-        if (subtitleData && subtitleData.text) {
+        if (hasRenderableSubtitle(subtitleData)) {
           try {
             await uiManager.showSubtitle(subtitleData);
           } catch (fallbackError) {

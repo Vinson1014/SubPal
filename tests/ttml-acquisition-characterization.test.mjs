@@ -112,6 +112,7 @@ async function createTTMLHarness({
     }
   };
   const window = {
+    get location() { return { pathname: `/watch/${context.videoId}` }; },
     dispatchEvent(event) {
       if (event.type === 'messageToContentScript') {
         runtimePublications.push(structuredClone(event.detail.message));
@@ -141,6 +142,9 @@ async function createTTMLHarness({
         if (selector === 'video') return { paused: videoPaused };
         if (selector === '.player-timedtext-text-container') return nativeSubtitleNode;
         return null;
+      },
+      querySelectorAll(selector) {
+        return selector === '.player-timedtext-text-container' && nativeSubtitleNode ? [nativeSubtitleNode] : [];
       }
     },
     setTimeout,
@@ -343,7 +347,8 @@ async function createTTMLHarness({
       // 使用真實 coordinator、初始化事件流與 UIManager；只替代 DOM／外部取得與不相關元件。
       const elements = new Map();
       sandbox.document = {
-        querySelector() { return null; },
+        querySelector: sandbox.document.querySelector,
+        querySelectorAll: sandbox.document.querySelectorAll,
         getElementById(id) { return elements.get(id) || null; },
         createElement() { return { id: '', textContent: '', remove() { elements.delete(this.id); } }; },
         head: { appendChild(element) { elements.set(element.id, element); } }
@@ -377,6 +382,7 @@ async function createTTMLHarness({
       const { UIManager } = await load('content/ui/ui-manager-new.js', specifier => uiDependencies.get(specifier) || components);
       const ui = new UIManager();
       const shown = [];
+      const toasts = [];
       ui.isInitialized = true;
       ui.currentMode = 'intercept';
       ui.subtitleDisplay = {
@@ -391,6 +397,8 @@ async function createTTMLHarness({
       ui.subtitleReplacer = { isInitialized: true, processSubtitle };
       ui.updateVoteDisplay = () => {};
       ui.setupSubtitleHoverEvents = () => {};
+      ui.showInfoToast = message => toasts.push(message);
+      ui.showWarningToast = message => toasts.push(message);
       ui.setupEventHandlers();
       const languageCode = await createSyntheticModule(sandbox, 'language-code.js', { toAPILanguageCode: value => value });
       const slotKey = await createSyntheticModule(sandbox, 'slot-key.js', { buildSlotKey: () => 'fixture-slot' });
@@ -422,6 +430,7 @@ async function createTTMLHarness({
         ui,
         errors,
         shown,
+        toasts,
         nativeHidden: () => elements.has('subpal-hide-native-subtitles'),
         dispatch: messaging.namespace.dispatchInternalEvent,
         settle: () => new Promise(resolve => setImmediate(resolve))
@@ -435,7 +444,12 @@ async function createTTMLHarness({
     advanceClock(milliseconds) { clockOffset += milliseconds; },
     setVideoPaused(value) { videoPaused = value; },
     setNativeSubtitleText(text, remount = false) {
-      if (remount || !nativeSubtitleNode) nativeSubtitleNode = { textContent: text, querySelectorAll: () => [] };
+      if (remount || !nativeSubtitleNode) nativeSubtitleNode = {
+        textContent: text,
+        get innerText() { return this.textContent; },
+        querySelectorAll: () => [],
+        getBoundingClientRect: () => ({ top: 95, bottom: 135, left: 850, right: 1070, width: 220, height: 40 })
+      };
       else nativeSubtitleNode.textContent = text;
     },
     createInterceptor() { return new module.namespace.SubtitleInterceptor(); },
@@ -660,6 +674,129 @@ test('first cue handoff hides native subtitles without waiting for another cue',
   assert.equal(view.nativeHidden(), true, 'the first visible custom cue must hide native subtitles');
 });
 
+test('short native cues use SubPal while the generic TTML and second line are still unverified', async t => {
+  const harness = await createTTMLHarness({ prepareSecondary: false });
+  t.after(() => harness.stop());
+  const view = await harness.connectNativeVisibilityUi({ dualSubtitleEnabled: true, processSubtitle() {
+    throw new Error('A display-only native cue must not create a replacement slot');
+  } });
+  const track = { code: 'zh-Hant', trackId: 'zh-track' };
+  await harness.changeContext({ currentTrack: { code: 'en', trackId: 'en-track' } });
+  harness.setPlaybackResult('current-language', ({ expected }) => {
+    assert.deepEqual(Object.keys(expected).sort(), ['epoch', 'sessionId', 'videoId']);
+    return { ok: true, value: { variant: 'current-language', language: track } };
+  });
+  harness.capture({ videoId: 'episode-A', language: 'zh', text: '整包尚未確認' });
+
+  for (const text of ['你呢', '好']) {
+    harness.setNativeSubtitleText(text, true);
+    harness.render();
+    await view.settle();
+    assert.equal(view.shown.at(-1)?.text, text);
+    assert.equal(view.shown.at(-1)?.position.top, 95, 'a native cue at the top must not jump down during handoff');
+    assert.equal(view.shown.at(-1)?.dualSubtitleData?.secondaryText, '');
+    assert.equal(view.nativeHidden(), true);
+    assert.equal(harness.readiness().primary.ready, false);
+    assert.equal(harness.readiness().secondary.ready, false);
+    assert.equal(harness.readiness().canHideNativeSubtitles, false, 'temporary display must not give TTML sticky ownership');
+
+    const count = view.shown.length;
+    await harness.changeContext({ currentTrack: track });
+    harness.setNativeSubtitleText(text, true);
+    harness.render();
+    assert.equal(view.nativeHidden(), true, 'a Netflix redraw of the same cue must not flash native');
+    await view.settle();
+    assert.equal(view.shown.length, count);
+
+    harness.setNativeSubtitleText('');
+    harness.render();
+    await view.settle();
+    assert.equal(view.nativeHidden(), false, 'native is restored during the gap');
+  }
+  assert.deepEqual(view.errors, []);
+  assert.deepEqual(view.toasts, []);
+});
+
+test('primary fallback gives one notice only for playback time spent seeing unhandled native subtitles', async t => {
+  const harness = await createTTMLHarness({ prepareSecondary: false });
+  t.after(() => harness.stop());
+  const view = await harness.connectNativeVisibilityUi({ render: () => false });
+  const track = { code: 'zh-Hant', trackId: 'zh-track' };
+  await harness.changeContext({ currentTrack: track });
+  harness.setPlaybackResult('current-language', { ok: true, value: { variant: 'current-language', language: track } });
+  harness.capture({ videoId: 'episode-A', language: 'zh', text: '整包尚未確認' });
+  async function playFrom(start, ticks) {
+    for (let tick = 0; tick < ticks; tick++) {
+      harness.setTimestamp(start + tick / 10);
+      harness.render();
+      await view.settle();
+    }
+  }
+  await playFrom(0, 150);
+  assert.deepEqual(view.toasts, []);
+  harness.setNativeSubtitleText('仍由 Netflix 顯示');
+  await playFrom(25, 15);
+  await playFrom(90, 15);
+  assert.deepEqual(view.toasts, [], 'silence or a seek must not count as exposed fallback');
+  await playFrom(100, 80);
+  assert.equal(view.toasts.length, 1);
+  assert.match(view.toasts[0], /同步.*Netflix 原生字幕/);
+  assert.equal(view.nativeHidden(), false);
+});
+
+test('native fallback rejects a different script and a track reply for a cue that already expired', async t => {
+  const harness = await createTTMLHarness({ prepareSecondary: false });
+  t.after(() => harness.stop());
+  const view = await harness.connectNativeVisibilityUi();
+  const track = { code: 'zh-Hant', trackId: 'zh-track' };
+  await harness.changeContext({ currentTrack: track });
+  harness.setPlaybackResult('current-language', { ok: true, value: {
+    variant: 'current-language', language: { ...track, code: 'zh-Hans' }
+  } });
+  harness.setNativeSubtitleText('错');
+  harness.render();
+  await view.settle();
+  assert.equal(view.shown.length, 0);
+  assert.equal(view.nativeHidden(), false);
+
+  let resolveTrack;
+  harness.setPlaybackResult('current-language', () => new Promise(resolve => { resolveTrack = resolve; }));
+  harness.setNativeSubtitleText('好', true);
+  harness.render();
+  harness.setNativeSubtitleText('');
+  resolveTrack({ ok: true, value: { variant: 'current-language', language: track } });
+  await view.settle();
+  assert.equal(view.shown.length, 0);
+  assert.equal(view.nativeHidden(), false);
+});
+
+test('a verified TTML cue takes ownership from the same temporary cue without dropping native hiding', async t => {
+  const harness = await createTTMLHarness({ prepareSecondary: false });
+  t.after(() => harness.stop());
+  const view = await harness.connectNativeVisibilityUi();
+  const track = { code: 'zh-Hant', trackId: 'zh-track' };
+  await harness.changeContext({ currentTrack: track });
+  harness.setPlaybackResult('current-language', { ok: true, value: { variant: 'current-language', language: track } });
+  harness.setNativeSubtitleText('好');
+  harness.render();
+  await view.settle();
+  assert.equal(view.shown.length, 1);
+  assert.equal(harness.readiness().canHideNativeSubtitles, false);
+
+  harness.capture({ videoId: 'episode-A', language: 'zh-Hant', text: '好' });
+  harness.render();
+  await view.settle();
+  assert.equal(view.shown.length, 2);
+  assert.equal(view.nativeHidden(), true);
+  assert.equal(harness.readiness().canHideNativeSubtitles, true);
+
+  harness.setTimestamp(75);
+  harness.setNativeSubtitleText('');
+  harness.render();
+  await view.settle();
+  assert.equal(view.nativeHidden(), true);
+});
+
 test('a delayed same-generation cue snapshot cannot restore native after the first successful render', async () => {
   const harness = await createTTMLHarness({ prepareSecondary: false });
   const view = await harness.connectNativeVisibilityUi();
@@ -763,6 +900,62 @@ test('a cue gap keeps native hidden after the first successful display', async (
 
   assert.equal(view.ui.currentSubtitle, null);
   assert.equal(view.nativeHidden(), true);
+});
+
+test('a verified secondary cue remains visible when its primary cue ends sooner', async t => {
+  const harness = await createTTMLHarness({ realDomMatcher: true });
+  t.after(() => harness.stop());
+  const replacements = [];
+  const view = await harness.connectNativeVisibilityUi({
+    dualSubtitleEnabled: true,
+    async processSubtitle(subtitle) { replacements.push(subtitle.text); return subtitle; }
+  });
+  harness.capture({ videoId: 'episode-A', language: 'en', text: JSON.stringify([
+    { startTime: 0, endTime: 4, text: 'A longer secondary cue' }
+  ]) });
+  harness.capture({ videoId: 'episode-A', language: 'zh-Hant', text: JSON.stringify([
+    { startTime: 0.5, endTime: 1.5, text: '主要字幕' }
+  ]) });
+  assert.equal(harness.readiness().primary.ready, true);
+  assert.equal(harness.readiness().secondary.ready, true);
+
+  harness.setTimestamp(0.25);
+  harness.render();
+  await view.settle();
+  assert.equal(view.shown.length, 0, 'no secondary-only display before the first verified primary handoff');
+  assert.equal(view.nativeHidden(), false);
+
+  harness.setTimestamp(1);
+  harness.render();
+  await view.settle();
+  assert.equal(view.shown.at(-1)?.text, '主要字幕');
+  assert.equal(view.nativeHidden(), true);
+
+  harness.setTimestamp(2);
+  harness.render();
+  await view.settle();
+  assert.equal(view.shown.at(-1)?.text, '');
+  assert.equal(view.shown.at(-1)?.dualSubtitleData?.secondaryText, 'A longer secondary cue');
+  assert.equal(view.nativeHidden(), true);
+  assert.deepEqual(replacements, ['主要字幕'], 'secondary-only display has no primary replacement slot');
+
+  harness.setTimestamp(5);
+  harness.render();
+  await view.settle();
+  assert.equal(view.ui.currentSubtitle, null);
+  assert.equal(view.nativeHidden(), true);
+
+  harness.setTimestamp(3);
+  harness.render();
+  await view.settle();
+  assert.equal(view.ui.currentSubtitle?.dualSubtitleData?.secondaryText, 'A longer secondary cue');
+  const readiness = harness.readiness();
+  view.dispatch({ type: 'SUBTITLE_READINESS_CHANGED', readiness: {
+    ...readiness,
+    renderReadiness: { ...readiness.renderReadiness, canHideNativeSubtitles: false, primarySubtitleSlotReady: false }
+  } });
+  assert.equal(view.ui.currentSubtitle, null, 'losing primary handoff must clear the secondary-only display');
+  assert.equal(view.nativeHidden(), false);
 });
 
 test('an old delayed empty result cannot hide a new-generation cue or restore native', async () => {

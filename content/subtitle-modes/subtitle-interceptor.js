@@ -70,6 +70,7 @@ class SubtitleInterceptor {
     // 渲染狀態
     this.currentTimestamp = 0;
     this.lastRenderedSubtitle = null;
+    this.nativeFallbackCue = null;
     this.renderInterval = null;
     this._renderGeneration = 0;
     this._internalEventDisposers = [];
@@ -107,8 +108,7 @@ class SubtitleInterceptor {
       lastSample: null,
       selectedCacheKey: null,
       selectedScore: null,
-      lastFailureReason: null,
-      toastShown: false
+      lastFailureReason: null
     };
 
     // DOM Overlap Matcher，在 startPrimaryDiscovery 時 lazy 初始化
@@ -649,6 +649,7 @@ class SubtitleInterceptor {
     // 清理狀態
     this.currentTimestamp = 0;
     this.lastRenderedSubtitle = null;
+    this.nativeFallbackCue = null;
     this._secondaryAcquisitionInFlight = null;
     this._hasSubpalEverShownSubtitle = false;
     this.dispatchSubtitleReadinessChanged('interceptor-stopped');
@@ -2614,6 +2615,77 @@ class SubtitleInterceptor {
     }
   }
 
+  getNativeFallbackNode() {
+    const [node, otherNode] = document.querySelectorAll(NATIVE_SUBTITLE_TEXT_SELECTOR);
+    // 多區域字幕保留 Netflix 排版，不能只複製第一個區域後隱藏整組。
+    if (!node || otherNode || node.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) return null;
+    return node;
+  }
+
+  updateNativeFallbackCue(context, currentTime) {
+    const node = this.getNativeFallbackNode();
+    const rawText = node?.textContent?.trim();
+    if (!rawText || context.state !== 'ready' || window.location.pathname !== `/watch/${context.videoId}` ||
+        document.querySelector('video')?.seeking) return false;
+
+    const previous = this.nativeFallbackCue;
+    if (previous && this.isNativeFallbackCueCurrent(previous, context, node)) {
+      previous.observedTrack = context.currentTrack;
+      this.emitNativeFallbackCue(previous, currentTime);
+      return true;
+    }
+
+    const language = this.primaryLanguage;
+    const cue = {
+      node, rawText, generation: this._renderGeneration, language,
+      text: node.innerText?.trim() || rawText,
+      videoId: context.videoId, epoch: context.epoch, sessionId: context.sessionId,
+      observedTrack: context.currentTrack,
+      position: this.calculateNativeFallbackPosition(node),
+      isCurrent: () => this.isNativeFallbackCueCurrent(cue),
+      verifiedTrack: null
+    };
+    this.nativeFallbackCue = cue;
+    this.emitNativeFallbackCue(cue, currentTime);
+
+    // 每個新原生 cue 讀一次即時軌道；不能把上次 PlaybackContext poll 的軌道當成當下語言。
+    void this.performPlayback('current-language', {}).then(result => {
+      const track = result?.ok ? result.value.language : null;
+      if (this.nativeFallbackCue !== cue || !cue.isCurrent() || this.isPrimarySubtitleSlotReady(language) ||
+          track?.isNoneTrack || track?.isForcedNarrative ||
+          !this.matchesLanguageForAcquisition(track?.code, language)) return;
+
+      cue.verifiedTrack = track;
+      this.emitNativeFallbackCue(cue, this.currentTimestamp);
+    }).catch(error => {
+      this.log('原生字幕單句確認失敗:', error);
+    });
+    return true;
+  }
+
+  isNativeFallbackCueCurrent(cue, context = this.getCurrentPlaybackContext(), node = this.getNativeFallbackNode()) {
+    const { rawText, videoId, sessionId, epoch, observedTrack, verifiedTrack, generation, language } = cue;
+    const track = context.currentTrack;
+    const sameObservedTrack = track?.trackId === observedTrack?.trackId && track?.code === observedTrack?.code;
+    // poll 追上已確認的即時選軌時，可以沿用顯示；其他選軌變更須重新確認。
+    const alignedWithVerifiedTrack = track?.code === verifiedTrack?.code && this.sameNetflixTrack(track, verifiedTrack);
+    // Netflix 會在同一句內重建節點；單句只顯示原生文字，相同文字可沿用顯示。
+    return this.isActive && this._renderGeneration === generation && this.primaryLanguage === language &&
+      context.state === 'ready' && context.videoId === videoId && context.sessionId === sessionId &&
+      context.epoch === epoch && (sameObservedTrack || alignedWithVerifiedTrack) &&
+      window.location.pathname === `/watch/${videoId}` && !document.querySelector('video')?.seeking &&
+      node?.textContent?.trim() === rawText;
+  }
+
+  emitNativeFallbackCue(cue, timestamp) {
+    dispatchInternalEvent({
+      type: 'PRIMARY_NATIVE_CUE',
+      cue,
+      timestamp,
+      dualSubtitleEnabled: this.dualSubtitleEnabled
+    });
+  }
+
   // 更新字幕顯示（保留原有邏輯，但移除 UI 操作）
   updateSubtitleDisplay() {
     try {
@@ -2628,6 +2700,14 @@ class SubtitleInterceptor {
       }
       
       this.currentTimestamp = currentTime;
+
+      const readiness = this.getSubtitleReadinessSnapshot();
+      if (this.isActive && !readiness.primary.ready && this.updateNativeFallbackCue(readiness.context, currentTime)) {
+        // 不從未確認的 TTML 取文字、時間軸或第二行。留待原有 discovery 確認後再交給整軌。
+        this.lastRenderedSubtitle = null;
+        return;
+      }
+      this.nativeFallbackCue = null;
       
       // 查找當前時間的字幕
       let primarySubtitle = null;
@@ -2652,17 +2732,21 @@ class SubtitleInterceptor {
         secondarySubtitle = findSubtitleByTime(this.secondarySubtitles, currentTime);
       }
       
-      // 構造雙語字幕數據
+      // 主要字幕接手前保留原生備援；接手後兩條軌各自遵守自己的 cue 結束時間。
+      if (!this.dualSubtitleEnabled || this.isSecondarySuppressed() ||
+          (!primarySubtitle?.text && !readiness.renderReadiness.canHideNativeSubtitles)) {
+        secondarySubtitle = null;
+      }
       const dualSubtitleData = {
         primaryText: primarySubtitle?.text || '',
-        secondaryText: this.dualSubtitleEnabled && !this.isSecondarySuppressed() ? (secondarySubtitle?.text || '') : '',
+        secondaryText: secondarySubtitle?.text || '',
         primaryLanguage: this.primaryLanguage,
         secondaryLanguage: this.effectiveSecondaryLanguage,
         timestamp: primarySubtitle?.startTime ?? currentTime,
         primarySubtitle: primarySubtitle,
-        secondarySubtitle: this.dualSubtitleEnabled && !this.isSecondarySuppressed() ? secondarySubtitle : null,
+        secondarySubtitle,
         isDualModeEnabled: this.dualSubtitleEnabled,
-        renderReadiness: this.getSubtitleReadinessSnapshot().renderReadiness
+        renderReadiness: readiness.renderReadiness
       };
       
       // 檢查是否需要更新（避免重複渲染）
@@ -2738,6 +2822,17 @@ class SubtitleInterceptor {
       isDualSubtitle: true,
       isEmpty: !dualSubtitleData.primaryText && !dualSubtitleData.secondaryText
     };
+  }
+
+  calculateNativeFallbackPosition(node) {
+    const rect = node.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return this.calculatePosition();
+
+    // 原生字幕可以出現在畫面頂端。沿用當句位置，並留出較大字型所需的橫向空間。
+    const center = rect.left + rect.width / 2;
+    const viewportWidth = window.innerWidth || rect.right;
+    const width = Math.max(rect.width, 2 * Math.min(center, viewportWidth - center));
+    return { top: rect.top, left: center - width / 2, width, height: rect.height, displayAlign: 'before' };
   }
 
   // 計算字幕位置（簡化版本）
@@ -2878,8 +2973,7 @@ class SubtitleInterceptor {
         lastSample: this.primaryDiscovery.lastSample,
         selectedCacheKey: this.primaryDiscovery.selectedCacheKey,
         selectedScore: this.primaryDiscovery.selectedScore,
-        lastFailureReason: this.primaryDiscovery.lastFailureReason,
-        toastShown: this.primaryDiscovery.toastShown
+        lastFailureReason: this.primaryDiscovery.lastFailureReason
       },
       // secondary DOM recovery 狀態
       secondaryRecovery: {
@@ -3726,9 +3820,7 @@ class SubtitleInterceptor {
       selectedCacheKey: null,
       selectedScore: null,
       lastFailureReason: null,
-      toastShown: false,
-      _startedContext: { videoId: context.videoId, epoch: context.epoch },
-      _domSampleEventFired: false
+      _startedContext: { videoId: context.videoId, epoch: context.epoch }
     };
 
     this.recordDebugEvent('PRIMARY_DISCOVERY_STARTED', {
@@ -3984,21 +4076,6 @@ class SubtitleInterceptor {
       this.primaryDiscovery.lastSample = sample;
       this.primaryDiscovery.sampleCount++;
 
-      // 觸發 DOM sample 檢測事件（每個 discovery context 只觸發一次），
-      // 供 UI 層判斷啟動 long recovery 逾時
-      if (!this.primaryDiscovery._domSampleEventFired) {
-        this.primaryDiscovery._domSampleEventFired = true;
-        const eventContext = this.getCurrentPlaybackContext();
-        dispatchInternalEvent({
-          type: 'PRIMARY_DISCOVERY_DOM_SAMPLE_DETECTED',
-          source: 'subtitle-interceptor',
-          videoId: eventContext.videoId,
-          epoch: eventContext.epoch,
-          sampleCount: this.primaryDiscovery.sampleCount,
-          timestamp: Date.now()
-        });
-      }
-
       this.recordDebugEvent('PRIMARY_DISCOVERY_DOM_SAMPLE', {
         sampleCount: this.primaryDiscovery.sampleCount,
         textLength: sample.text.length,
@@ -4170,21 +4247,6 @@ class SubtitleInterceptor {
         source: 'mutation-observer'
       };
       this.primaryDiscovery.sampleCount++;
-
-      // 觸發 DOM sample 檢測事件（每個 discovery context 只觸發一次），
-      // 供 UI 層判斷啟動 long recovery 逾時
-      if (!this.primaryDiscovery._domSampleEventFired) {
-        this.primaryDiscovery._domSampleEventFired = true;
-        const domEventContext = this.getCurrentPlaybackContext();
-        dispatchInternalEvent({
-          type: 'PRIMARY_DISCOVERY_DOM_SAMPLE_DETECTED',
-          source: 'subtitle-interceptor',
-          videoId: domEventContext.videoId,
-          epoch: domEventContext.epoch,
-          sampleCount: this.primaryDiscovery.sampleCount,
-          timestamp: Date.now()
-        });
-      }
     }
 
     if (result.matched) {
