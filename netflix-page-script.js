@@ -373,9 +373,7 @@
       // 步驟3: 執行語言切換
       try {
         const trackList = this.videoPlayer.getTimedTextTrackList();
-        if (!trackList || trackList.length === 0) {
-          throw new Error('無法獲取字幕軌道列表');
-        }
+        if (!Array.isArray(trackList) || trackList.length === 0) return null;
 
         // 找出所有匹配語言的軌道
         const matchingTracks = trackList.filter(track => track.bcp47 === languageCode);
@@ -2942,8 +2940,10 @@
         if (!privateContextMatches(getPrivatePlaybackSnapshot(), envelope.context)) return privateFail('stale-context', 'page-context-mismatch');
       } else if (envelope.variant === 'switch-language') {
         targetLanguage = await playerHelper.switchToLanguage(envelope.payload.languageCode);
-        if (!targetLanguage ||
-          !privateContextMatches(getPrivatePlaybackSnapshot(), envelope.context)) return privateFail('stale-context', 'page-context-mismatch');
+        if (!privateContextMatches(getPrivatePlaybackSnapshot(), envelope.context)) {
+          return privateFail('stale-context', 'page-context-mismatch');
+        }
+        if (!targetLanguage) return privateFail('domain-rejected', 'timed-text-track-list-not-ready');
       } else if (envelope.variant === 'switch-track') {
         targetLanguage = await playerHelper.switchToTrack(envelope.payload.trackId);
         if (!targetLanguage ||

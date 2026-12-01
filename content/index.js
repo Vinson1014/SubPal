@@ -180,14 +180,11 @@ async function initializeSubPal() {
   }
 }
 
-// 主執行邏輯
+// 入口注入時 page script 已握手；DOM 就緒後交由初始化流程處理其餘依賴。
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', () => {
-    setTimeout(initializeSubPal, 1000); // 延遲1秒確保頁面加載完成
-  });
+  document.addEventListener('DOMContentLoaded', initializeSubPal, { once: true });
 } else {
-  // 頁面已加載完成，延遲初始化
-  setTimeout(initializeSubPal, 500);
+  void initializeSubPal();
 }
 
 // 導出供其他模塊使用

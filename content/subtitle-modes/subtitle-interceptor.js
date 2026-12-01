@@ -52,6 +52,7 @@ class SubtitleInterceptor {
     this._secondaryTrackSelectionInFlight = null;
     this._secondaryWasSuppressed = false;
     this._primaryOnlyReload = false;
+    this._primaryTrackListRetryKey = null;
     this._originalLanguageResolution = null;
     this._autoSecondaryRetry = null;
     this._autoSecondaryFailureReadinessKey = null;
@@ -2421,10 +2422,11 @@ class SubtitleInterceptor {
         reason,
         error: error.message
       });
-      this.lastSubtitleMissingReasons[role] = 'switch-track-timeout';
+      const failureReason = error.message === 'timed-text-track-list-not-ready' ? error.message : 'switch-track-timeout';
+      this.lastSubtitleMissingReasons[role] = failureReason;
       return {
         ready: false,
-        reason: 'switch-track-timeout',
+        reason: failureReason,
         error: error.message
       };
     }
@@ -5060,6 +5062,10 @@ class SubtitleInterceptor {
           timestamp: Date.now()
         });
 
+        if (resolveWaiters && !this.matchesLanguageForAcquisition(language, this.primaryLanguage)) {
+          this.retryPrimaryAfterLiveTtml(gate);
+        }
+
         this.log(`TTML解析完成: ${language}, 共 ${subtitles.length} 條字幕, ${Object.keys(regionConfigs).length} 個 region 配置`);
 
         // 只有當前影片才觸發即時處理
@@ -5151,6 +5157,27 @@ class SubtitleInterceptor {
       });
       return finish({ status: 'domain-rejected', category: 'parse', reason: 'error' });
     }
+  }
+
+  retryPrimaryAfterLiveTtml(gate) {
+    const lastPrimary = this.lastAcquisitionResults.primary;
+    const context = lastPrimary?.diagnosis?.context;
+    if (!this.isActive || lastPrimary?.reason !== 'timed-text-track-list-not-ready' ||
+        lastPrimary.languageCode !== this.primaryLanguage || !context ||
+        gate.reason !== 'accepted' || gate.contextState !== 'ready' ||
+        !gate.requestSessionId || gate.requestSessionId !== gate.contextSessionId ||
+        gate.evidenceConfidence !== 'high' || gate.evidenceVideoId !== gate.currentVideoId ||
+        context.videoId !== gate.currentVideoId || context.sessionId !== gate.contextSessionId ||
+        context.epoch !== gate.contextEpoch || this.isPrimarySubtitleSlotReady()) return;
+
+    // 冷開時原生軌的字幕已到，但主要軌首次切換曾因清單為空而失敗：提前補試一次。
+    const key = JSON.stringify([context.videoId, context.sessionId, context.epoch, this.primaryLanguage]);
+    if (this._primaryTrackListRetryKey === key) return;
+    this._primaryTrackListRetryKey = key;
+    this.recordDebugEvent('PRIMARY_TRACK_LIST_RETRY_AFTER_LIVE_TTML');
+    this.loadInterceptedSubtitles({ primaryOnly: true }).catch(error => {
+      this.recordDebugEvent('PRIMARY_TRACK_LIST_RETRY_FAILED', { error: error.message });
+    });
   }
 
   /**

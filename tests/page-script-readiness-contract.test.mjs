@@ -115,6 +115,53 @@ test('Given the retired Netflix API bridge When its module is requested Then it 
   );
 });
 
+test('MAIN entry starts on DOM readiness without an extra timer', async (t) => {
+  const source = await readFile(new URL('../content/index.js', import.meta.url), 'utf8');
+  for (const readyState of ['loading', 'interactive', 'complete']) {
+    await t.test(readyState, async () => {
+      const { context } = createContext();
+      const listeners = [];
+      const timers = [];
+      context.document.readyState = readyState;
+      context.document.addEventListener = (...args) => listeners.push(args);
+      context.setTimeout = (...args) => timers.push(args);
+      let starts = 0;
+      const manager = await createModule(context, 'initialization-manager', {
+        initializationManager: {
+          async initialize() { starts += 1; return true; },
+          getComponents: () => ({})
+        }
+      });
+      const config = await createModule(context, 'config-bridge', {
+        configBridge: { get: () => false, subscribe() {} }
+      });
+      const entry = new vm.SourceTextModule(source, {
+        context,
+        importModuleDynamically: () => config
+      });
+      await entry.link(() => manager);
+      await entry.evaluate();
+
+      if (readyState === 'loading') {
+        assert.equal(starts, 0);
+        assert.equal(listeners.length, 1);
+        const [event, start, options] = listeners[0];
+        assert.equal(event, 'DOMContentLoaded');
+        assert.equal(typeof start, 'function');
+        context.document.readyState = 'interactive';
+        await start();
+        assert.equal(options?.once, true);
+      } else {
+        assert.equal(listeners.length, 0);
+      }
+      assert.equal(starts, 1);
+      assert.deepEqual(timers, []);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(context.window.subpalApp?.isInitialized, true);
+    });
+  }
+});
+
 test('Given MAIN initialization When page readiness succeeds or times out Then it waits once and never requests an append', async (t) => {
   await t.test('success', async () => {
     const waits = [];

@@ -1750,6 +1750,54 @@ test('primary discovery renders a preloaded generic track only after confirming 
   assert.equal(harness.playbackCalls().some(call => call.variant.startsWith('switch-')), false);
 });
 
+test('the first live TTML retries a primary switch blocked by an empty track list without waiting for a context poll', async t => {
+  for (const epochChanged of [false, true]) {
+    await t.test(epochChanged ? 'ignores the previous epoch’s failure' : 'retries once for the current watch session', async t => {
+      const harness = await createTTMLHarness({ prepareSecondary: false });
+      t.after(() => harness.stop());
+      const interceptor = harness.interceptor();
+      const videoId = '81234567';
+      const context = { videoId, sessionId: `watch-${videoId}`, epoch: 1 };
+      await harness.changeContext(context);
+      interceptor.isActive = true;
+      interceptor.applyDualSubtitleEnabled(false);
+      const original = { bcp47: 'en', trackId: 'en-track', isForcedNarrative: false };
+      const primary = { bcp47: 'zh-Hant', trackId: 'zh-track', isForcedNarrative: false };
+      const tracks = [];
+      const page = createPrivatePlaybackPage({
+        context, tracks, startingTrack: original,
+        async afterSet(track) {
+          if (track === primary) harness.capture({ videoId, language: 'zh-Hant', text: 'primary', trackId: primary.trackId });
+        }
+      });
+      for (const variant of ['current-language', 'switch-language', 'switch-track']) {
+        harness.setPlaybackResult(variant, input => page.perform(input.variant, input.payload, input.expected));
+      }
+      const switchCalls = () => harness.playbackCalls().filter(call => call.variant === 'switch-language').length;
+      const blocked = await interceptor.ensureLanguageAvailable('zh-Hant', 'primary');
+      assert.equal(blocked.reason, 'timed-text-track-list-not-ready');
+      assert.equal(switchCalls(), 1);
+      assert.deepEqual(page.mutations, []);
+
+      tracks.push(original, primary);
+      if (epochChanged) await harness.changeContext({ epoch: 2 });
+      harness.capture({ videoId, language: 'en', text: 'An old session', sessionVideoId: 'old' });
+      await harness.settleRuntime();
+      assert.equal(switchCalls(), 1);
+      harness.capture({ videoId, language: 'en', text: 'The actual native track' });
+      harness.capture({ videoId, language: 'en', text: 'Repeated capture' });
+      await harness.settleRuntime();
+
+      assert.equal(switchCalls(), epochChanged ? 1 : 2);
+      assert.equal(harness.readiness().primary.ready, !epochChanged);
+      assert.equal(interceptor.debugEvents.filter(event => event.type === 'PRIMARY_TRACK_LIST_RETRY_AFTER_LIVE_TTML').length,
+        epochChanged ? 0 : 1);
+      assert.deepEqual(page.mutations, epochChanged ? [] : ['zh-track', 'en-track']);
+      assert.equal(page.current(), original);
+    });
+  }
+});
+
 test('primary acquisition can use the current viewable’s active TTML before any native cue', async t => {
   const harness = await createTTMLHarness({ prepareSecondary: false });
   t.after(() => harness.stop());
