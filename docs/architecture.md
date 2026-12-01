@@ -1439,6 +1439,8 @@ function renderBilingualSubtitle(primary, secondary) {
 
 timeout、斷線、stale、格式錯誤不授權手動 fallback。回退成功仍標示 isManualFallback，不假報已解析原始語言。DOM emergency／page-script 不可用時不產生第二字幕，維持主要／原生字幕退路。warning 沿既有 readiness 路徑，只在雙語 + auto 時每部影片每種原因最多一次。
 
+音軌清單還是空陣列時不消耗取得次數，也不更新清單 revision；主要字幕經 TTML 攔截或快取載入而就緒時，可在同一播放情境提早重讀一次，仍為空時由既有 context poll 補試。
+
 **生命週期與有限重試**：以 video／session／epoch／清單 revision 管理成功、負結果及 single-flight promise。最多含首次三次，僅既有 PLAYBACK_CONTEXT_POLLED（3 秒節奏）授權後續重試，不新增 timer；未 ready 的 primary defer 不耗額度。revision 只反映音軌／字幕清單內容，不含目前配音／字幕選取；暫時讀不到清單不重置額度。單純配音、口述影像或 primary 選取改變不重新解析／取得次要字幕；若 Netflix 同時改寫實際字幕清單（例如 forced 軌或完整軌 identity），仍依清單 revision 重新解析並優先復用 cache，不把它當成單純選取變更。雙語關閉不啟動工作；重開可沿用已完成 cache，但不能復活舊 pending 工作。
 
 換片先同步清除 secondary slot／index／meta／effective／選軌與舊 record，不因第二字幕失效清主要資料。不可變 invocation、resolution generation 與 target generation 阻擋晚到結果及 ABA；primary／secondary／legacy／DOM recovery 的整段 cache、setter、等待與 finally 共用原生切軌序列。setter 回應保存呼叫前的實際 target 投影，consumer 認領前再驗請求目標，不把 await 後的使用者軌當 owner。restore 使用原 expected context；關閉雙語雖撤銷取得，仍允許同 context／目標且 native identity 仍 owned 的 cleanup，讀取後及 setter 前再驗，避免覆寫使用者自行換軌。

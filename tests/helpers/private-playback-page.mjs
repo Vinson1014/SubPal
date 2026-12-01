@@ -5,9 +5,10 @@ import { createPlayback } from '../../content/system/capabilities/playback.js';
 
 const source = await readFile(new URL('../../netflix-page-script.js', import.meta.url), 'utf8');
 const selectionSource = await readFile(new URL('../../shared/secondary-track-selection.js', import.meta.url), 'utf8');
+const originalLanguageSource = await readFile(new URL('../../shared/original-language-resolver.js', import.meta.url), 'utf8');
 
 // 真實 classic page producer；僅替換 Netflix player 與訊息 transport，不替換 dispatcher。
-export function createPrivatePlaybackPage({ context, tracks, startingTrack, afterSet = async () => {} }) {
+export function createPrivatePlaybackPage({ context, tracks, startingTrack, readAudioTracks, afterSet = async () => {} }) {
   const listeners = new Map();
   const responses = new Map();
   const mutations = [];
@@ -19,6 +20,7 @@ export function createPrivatePlaybackPage({ context, tracks, startingTrack, afte
     getDuration: () => 600000,
     getTimedTextTrack: () => current,
     getTimedTextTrackList: () => tracks,
+    getAudioTrackList: readAudioTracks,
     async setTimedTextTrack(track) {
       mutations.push(track.trackId);
       current = track;
@@ -54,8 +56,12 @@ export function createPrivatePlaybackPage({ context, tracks, startingTrack, afte
   vm.runInContext(source, sandbox, {
     filename: 'netflix-page-script.js',
     async importModuleDynamically(specifier) {
-      assert.equal(specifier, './shared/secondary-track-selection.js');
-      const module = new vm.SourceTextModule(selectionSource, { context: sandbox });
+      const dependency = {
+        './shared/secondary-track-selection.js': selectionSource,
+        './shared/original-language-resolver.js': originalLanguageSource
+      }[specifier];
+      assert.ok(dependency, `Unexpected dynamic import: ${specifier}`);
+      const module = new vm.SourceTextModule(dependency, { context: sandbox });
       await module.link(() => { throw new Error('Unexpected dependency'); });
       await module.evaluate();
       return module;
@@ -68,7 +74,8 @@ export function createPrivatePlaybackPage({ context, tracks, startingTrack, afte
       const result = new Promise(resolve => { responses.set(id, resolve); });
       window.dispatchEvent({ type: 'message', source: window, origin: location.origin, data: {
         source: 'subpal-content-script', target: 'subpal-page-script', envelope: {
-          protocolVersion: 1, requestId: id, kind: 'playback', context: expected,
+          protocolVersion: 1, requestId: id, kind: 'playback',
+          ...(expected ? { context: expected } : {}),
           payload: { variant, payload }
         }
       } });
@@ -78,6 +85,8 @@ export function createPrivatePlaybackPage({ context, tracks, startingTrack, afte
   return {
     mutations,
     current: () => current,
-    perform: (variant, payload = {}, expected = context) => playback.perform({ variant, payload, expected })
+    perform: (variant, payload = {}, expected = context) => playback.perform(
+      variant === 'context-snapshot' ? { variant, payload } : { variant, payload, expected }
+    )
   };
 }

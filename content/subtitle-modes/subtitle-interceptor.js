@@ -461,8 +461,10 @@ class SubtitleInterceptor {
       this.setEffectiveSecondaryLanguage(null, { status: 'resolving', reason: 'original-language-not-resolved' });
       this.recordDebugEvent('ORIGINAL_LANGUAGE_RESOLUTION_STARTED', { context });
       record.promise = this.performPlayback('original-language', {}).then(async result => {
+        const reason = this.getPlaybackFailureCode(result, 'original-language-unavailable');
         record.result = result?.ok ? result.value.originalLanguage : {
-          status: 'unavailable', reason: this.getPlaybackFailureCode(result, 'original-language-unavailable')
+          status: reason === 'audio-track-list-not-ready' ? 'resolving' : 'unavailable',
+          reason
         };
         // 只有音軌讀取本身失敗才回退；timeout／斷線／stale／格式錯誤不是此授權。
         if (result?.error?.kind === 'domain-rejected' && result.error.code === 'original-language-unavailable' && result.error.retryable === false) {
@@ -811,7 +813,10 @@ class SubtitleInterceptor {
       // ensureLanguageAvailable 會先用 parsed/raw cache，再必要時切換或 refresh Netflix 字幕軌。
       await this.ensureLanguageAvailable(this.primaryLanguage, 'primary', { defaultLanguage });
       if (isCurrent() && this.dualSubtitleEnabled && !primaryOnly) {
-        await this.ensureSecondaryLanguageAvailableOnce('load-intercepted-subtitles', { defaultLanguage });
+        await this.ensureSecondaryLanguageAvailableOnce('load-intercepted-subtitles', {
+          defaultLanguage,
+          retryAudioListOnPrimaryReady: this.isPrimarySubtitleSlotReady()
+        });
       }
 
       // 每個取得工作只在仍擁有自己的 target 時還原；不可在這裡再盲切預設語言。
@@ -1603,10 +1608,22 @@ class SubtitleInterceptor {
         this.setEffectiveSecondaryLanguage(null, { status: 'resolving', reason: 'track-list-changed' });
       }
       // 清單 revision 不含目前音軌／字幕軌選取，不能被 SubPal 自己的切軌重置。
-      record = { context, revision, attempts: 0, result: null, promise: null };
+      record = {
+        context, revision, attempts: 0, result: null, promise: null,
+        // 同一播放情境即使清單 revision 改變，也只提早補讀一次。
+        retriedAudioListOnPrimaryReady: record?.retriedAudioListOnPrimaryReady ?? false
+      };
       this._autoSecondaryRetry = record;
       this._originalLanguageResolution = null;
       this._secondaryTrackSelection = null;
+    }
+    // 主要字幕可能先於第一次原音查詢回應；等同一筆工作結束再判斷是否需補試。
+    if (record.promise && options.retryAudioListOnPrimaryReady && !record.retriedAudioListOnPrimaryReady) {
+      const work = this.captureSecondaryWork();
+      await record.promise;
+      if (this._autoSecondaryRetry !== record || !this.isSecondaryWorkCurrent(work)) {
+        return { success: false, reason: 'stale-secondary-work' };
+      }
     }
     if (record.promise) return record.promise;
     const currentResolution = this._originalLanguageResolution;
@@ -1619,8 +1636,11 @@ class SubtitleInterceptor {
       });
       return record.result;
     }
-    // 一般 cache reload 不重試；只有既有 context poll 可以消耗下一次額度。
-    if (record.result && (record.result.success || !options.retryAuto || record.attempts >= 3)) {
+    // Primary 就緒時重讀一次先前空白的音軌清單；其他失敗維持由 context poll 補試。
+    const retryAudioList = options.retryAudioListOnPrimaryReady && !record.retriedAudioListOnPrimaryReady &&
+      record.result?.reason === 'audio-track-list-not-ready' && this.isPrimarySubtitleSlotReady(this.primaryLanguage, context);
+    if (record.result && (record.result.success || (!options.retryAuto && !retryAudioList) ||
+        record.attempts >= 3)) {
       const resolution = this._originalLanguageResolution;
       if (resolution && !resolution.pending && !this.isOriginalLanguageResolutionCurrent(resolution)) {
         // 新 invocation 才能重新授權同 context 的完成資料；publisher／舊 pending snapshot 不可代勞。
@@ -1634,6 +1654,7 @@ class SubtitleInterceptor {
       void this.publishSecondaryRuntimeStatus();
       return record.result;
     }
+    if (retryAudioList) record.retriedAudioListOnPrimaryReady = true;
     if (record.result) {
       if (this._originalLanguageResolution?.result?.status !== 'resolved') this._originalLanguageResolution = null;
       this._secondaryTrackSelection = null;
@@ -1646,6 +1667,12 @@ class SubtitleInterceptor {
           this.configuredSecondaryLanguage !== 'auto') return result;
       const latest = this.getCurrentPlaybackContext();
       if (latest.videoId !== context.videoId || latest.sessionId !== context.sessionId || latest.epoch !== context.epoch) return result;
+      if (result.reason === 'audio-track-list-not-ready') {
+        // 清單尚未載入不消耗失敗額度；可由主要字幕就緒或下一輪 context poll 再讀。
+        record.result = result;
+        record.attempts -= 1;
+        return result;
+      }
       if (result.reason === 'deferred-primary-not-ready' || result.reason === 'dual-subtitle-disabled' ||
           result.reason?.startsWith('stale-') || result.reason === 'invalid-context') {
         record.attempts -= 1;
@@ -5016,7 +5043,8 @@ class SubtitleInterceptor {
           primaryLanguage: this.primaryLanguage
         });
         this.ensureSecondaryLanguageAvailableOnce('primary-ready-trigger', {
-          defaultLanguage: this.primaryLanguage
+          defaultLanguage: this.primaryLanguage,
+          retryAudioListOnPrimaryReady: true
         }).catch(error => {
           this.log('Secondary acquisition triggered after primary ready failed:', error.message);
         });

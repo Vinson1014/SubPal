@@ -2626,6 +2626,143 @@ test('auto original unknown, ambiguous and missing subtitles keep primary ready 
   }
 });
 
+test('primary TTML retries a cold audio list and promotes cached secondary before the next context poll', async t => {
+  for (const firstReadPending of [false, true]) {
+    await t.test(firstReadPending ? 'initial audio read still in flight' : 'initial audio read already returned empty', async t => {
+      const harness = await createTTMLHarness({ prepareSecondary: false, realContextPoll: true });
+      t.after(() => harness.stop());
+      const interceptor = harness.interceptor();
+      interceptor.applyConfiguredSecondaryLanguage('auto');
+      interceptor.applyDualSubtitleEnabled(true);
+      interceptor.isActive = true;
+      const empty = { ok: false, error: { kind: 'domain-rejected', code: 'audio-track-list-not-ready', retryable: true } };
+      let finish;
+      const initialAudioRead = firstReadPending ? new Promise(resolve => { finish = resolve; }) : empty;
+      harness.setPlaybackResult('original-language', () => initialAudioRead);
+      const initial = interceptor.ensureSecondaryLanguageAvailableOnce('startup');
+      if (!firstReadPending) assert.equal((await initial).reason, 'audio-track-list-not-ready');
+
+      harness.setPlaybackResult('original-language', { ok: true, value: { variant: 'original-language', originalLanguage: {
+        status: 'resolved', reason: 'native-audio-language', baseLanguage: 'en', languages: ['en']
+      } } });
+      harness.capture({ videoId: 'episode-A', language: 'en', text: 'Cached secondary', trackId: 'en-track' });
+      harness.capture({ videoId: 'episode-A', language: 'zh-Hant', text: 'Current primary' });
+      if (firstReadPending) {
+        harness.capture({ videoId: 'episode-A', language: 'zh-Hant', text: 'Current primary' });
+        assert.equal(interceptor.debugEvents.filter(event => event.type === 'SECONDARY_ACQUISITION_TRIGGERED_AFTER_PRIMARY_READY').length, 2);
+      }
+      finish?.(empty);
+      assert.equal((await initial).reason, 'audio-track-list-not-ready');
+      await harness.settleRuntime();
+
+      assert.equal(harness.render().primaryText, 'Current primary');
+      assert.equal(harness.render().secondaryText, 'Cached secondary');
+      assert.equal(harness.playbackCalls().filter(call => call.variant === 'original-language').length, 2);
+      assert.equal(harness.playbackCalls().some(call => call.variant.startsWith('switch-')), false);
+    });
+  }
+});
+
+test('repeated primary updates allow only one early empty-audio retry and leave the context poll fallback', async t => {
+  const harness = await createTTMLHarness({ prepareSecondary: false, realContextPoll: true });
+  t.after(() => harness.stop());
+  const interceptor = harness.interceptor();
+  const videoId = '12345678';
+  await harness.changeContext({ videoId, sessionId: `watch-${videoId}` });
+  await harness.poll();
+  interceptor.setupEventHandlers();
+  interceptor.applyConfiguredSecondaryLanguage('auto');
+  interceptor.applyDualSubtitleEnabled(true);
+  interceptor.isActive = true;
+  let audioTracks = [];
+  const page = createPrivatePlaybackPage({
+    context: harness.readiness().context,
+    tracks: [],
+    startingTrack: null,
+    readAudioTracks: () => audioTracks
+  });
+  const readRevision = async () => (await page.perform('context-snapshot')).value.playback.trackListRevision;
+  harness.setPlaybackResult('original-language', ({ expected }) => page.perform('original-language', {}, expected));
+  const reads = () => harness.playbackCalls().filter(call => call.variant === 'original-language').length;
+  assert.equal((await interceptor.ensureSecondaryLanguageAvailableOnce('startup')).reason, 'audio-track-list-not-ready');
+  harness.capture({ videoId, language: 'en', text: 'Cached secondary', trackId: 'en-track' });
+  harness.capture({ videoId, language: 'zh-Hant', text: 'Current primary' });
+  await harness.settleRuntime();
+  assert.equal(reads(), 2);
+  assert.equal(await readRevision(), null);
+  await harness.poll();
+  await harness.poll();
+  assert.equal(reads(), 4);
+  assert.equal(harness.readiness().secondary.resolution.status, 'resolving');
+
+  const readyAudioTracks = [{ bcp47: 'en', isNative: true }];
+  audioTracks = readyAudioTracks;
+  harness.capture({ videoId, language: 'zh-Hant', text: 'Updated primary' });
+  await harness.settleRuntime();
+  assert.equal(interceptor.debugEvents.filter(event => event.type === 'SECONDARY_ACQUISITION_TRIGGERED_AFTER_PRIMARY_READY').length, 2);
+  assert.equal(reads(), 4);
+  assert.equal(harness.readiness().secondary.ready, false);
+  await harness.poll();
+  assert.equal(reads(), 5);
+  assert.equal(harness.render().secondaryText, 'Cached secondary');
+
+  const revision = await readRevision();
+  assert.ok(Number.isSafeInteger(revision));
+  audioTracks = [];
+  assert.equal(await readRevision(), null);
+  audioTracks = readyAudioTracks;
+  assert.equal(await readRevision(), revision);
+});
+
+test('primary-ready audio retry is discarded if the playback context changes during the first read', async t => {
+  const harness = await createTTMLHarness({ prepareSecondary: false });
+  t.after(() => harness.stop());
+  const interceptor = harness.interceptor();
+  interceptor.applyConfiguredSecondaryLanguage('auto');
+  interceptor.applyDualSubtitleEnabled(true);
+  let finish;
+  harness.setPlaybackResult('original-language', () => new Promise(resolve => { finish = resolve; }));
+  const initial = interceptor.ensureSecondaryLanguageAvailableOnce('startup');
+  harness.capture({ videoId: 'episode-A', language: 'zh-Hant', text: 'Previous primary' });
+  assert.ok(interceptor.debugEvents.some(event => event.type === 'SECONDARY_ACQUISITION_TRIGGERED_AFTER_PRIMARY_READY'));
+  await harness.changeContext({ videoId: 'episode-B', sessionId: 'watch-episode-B', epoch: 2 });
+  finish({ ok: false, error: { kind: 'domain-rejected', code: 'audio-track-list-not-ready', retryable: true } });
+  await initial;
+  await harness.settleRuntime();
+
+  assert.equal(harness.readiness().context.videoId, 'episode-B');
+  assert.equal(harness.readiness().secondary.ready, false);
+  assert.equal(harness.playbackCalls().filter(call => call.variant === 'original-language').length, 1);
+});
+
+test('cached primary load retries a cold audio list before the next context poll', async t => {
+  const harness = await createTTMLHarness({ prepareSecondary: false, realContextPoll: true });
+  t.after(() => harness.stop());
+  const interceptor = harness.interceptor();
+  interceptor.setupEventHandlers();
+  interceptor.applyConfiguredSecondaryLanguage('auto');
+  interceptor.applyDualSubtitleEnabled(true);
+  interceptor.isActive = true;
+  harness.setPlaybackResult('original-language', {
+    ok: false, error: { kind: 'domain-rejected', code: 'audio-track-list-not-ready', retryable: true }
+  });
+  assert.equal((await interceptor.ensureSecondaryLanguageAvailableOnce('startup')).reason, 'audio-track-list-not-ready');
+
+  interceptor.primaryLanguage = 'ja';
+  harness.capture({ videoId: 'episode-A', language: 'zh-Hant', text: 'Cached primary' });
+  harness.capture({ videoId: 'episode-A', language: 'en', text: 'Cached secondary', trackId: 'en-track' });
+  interceptor.primaryLanguage = 'zh-Hant';
+  harness.setPlaybackResult('original-language', { ok: true, value: { variant: 'original-language', originalLanguage: {
+    status: 'resolved', reason: 'native-audio-language', baseLanguage: 'en', languages: ['en']
+  } } });
+
+  await interceptor.loadInterceptedSubtitles();
+  assert.equal(harness.render().primaryText, 'Cached primary');
+  assert.equal(harness.render().secondaryText, 'Cached secondary');
+  assert.equal(harness.playbackCalls().filter(call => call.variant === 'original-language').length, 2);
+  assert.equal(harness.playbackCalls().some(call => call.variant.startsWith('switch-')), false);
+});
+
 test('only audio capability unavailable with working playback falls back to last manual and keeps configured auto', async () => {
   const harness = await createTTMLHarness({ prepareSecondary: false });
   const interceptor = harness.interceptor();

@@ -2781,7 +2781,7 @@
       if (typeof player?.getAudioTrackList !== 'function' || typeof player?.getTimedTextTrackList !== 'function') return null;
       const audio = player.getAudioTrackList();
       const text = player.getTimedTextTrackList();
-      if (!Array.isArray(audio) || !Array.isArray(text)) return null;
+      if (!Array.isArray(audio) || audio.length === 0 || !Array.isArray(text)) return null;
       const string = value => typeof value === 'string' ? value : null;
       const identity = value => typeof value === 'string' || Number.isFinite(value) ? value : null;
       const fingerprint = JSON.stringify([
@@ -2827,6 +2827,8 @@
       }
       const audioTracks = player.getAudioTrackList();
       if (!Array.isArray(audioTracks)) return privateFail('domain-rejected', 'original-language-unavailable');
+      // 播放情境可先就緒，空陣列代表音軌資料還沒到，不能視為沒有可辨認的原音。
+      if (audioTracks.length === 0) return privateFail('domain-rejected', 'audio-track-list-not-ready');
       const originalLanguage = resolveOriginalLanguage(audioTracks);
       const afterRead = getPrivatePlaybackSnapshot();
       if (!privateContextMatches(afterRead, context) || afterRead.pageUrlVideoId !== context.videoId) {
