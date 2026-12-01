@@ -817,7 +817,13 @@ class DOMOverlapMatcher {
       return b.requestTime - a.requestTime;
     });
 
-    return results.filter(result => result.passing);
+    // CDN 重送可用不同 cache key 帶回完全相同的 TTML。排序後保留歸屬證據較強的那份。
+    const seenContent = new Set();
+    return results.filter(result => {
+      if (!result.passing || seenContent.has(result.rawContent)) return false;
+      seenContent.add(result.rawContent);
+      return true;
+    });
   }
 
   isCrossContextCandidate(candidate, context) {
@@ -835,8 +841,8 @@ class DOMOverlapMatcher {
       return ranked[0];
     }
     const confirmed = previous ? ranked.filter(candidate => {
-      const earlier = previous.candidates.get(candidate.cacheKey);
-      return earlier?.rawContent === candidate.rawContent &&
+      const earlier = previous.candidates.get(candidate.rawContent);
+      return earlier &&
         !candidate.cueStarts.some(start => earlier.cueStarts.includes(start)) &&
         earlier.cueText !== this.normalizeText(candidate.cueText);
     }) : [];
@@ -849,8 +855,8 @@ class DOMOverlapMatcher {
     confirmation.pending = {
       key, text: sample.normalizedText, timestamp: sample.timestamp,
       candidates: new Map((confirmed.length ? confirmed : ranked).map(candidate => [
-        candidate.cacheKey, {
-          rawContent: candidate.rawContent, cueStarts: candidate.cueStarts, cueText: this.normalizeText(candidate.cueText)
+         candidate.rawContent, {
+           cueStarts: candidate.cueStarts, cueText: this.normalizeText(candidate.cueText)
         }
       ]))
     };

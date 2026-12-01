@@ -404,6 +404,43 @@ test('DOM confirmation cannot combine samples across a playback epoch or silentl
   assert.equal((await sample(third, 10)).result.cacheKey, wantedKey);
 });
 
+test('identical TTML cached under different keys confirms as one candidate', async t => {
+  const context = { videoId: 'episode-B', sessionId: 'watch-B', epoch: 2, state: 'ready' };
+  const first = '我們一起搭火車';
+  const second = '天氣預報說今天有雨';
+  const raw = JSON.stringify([
+    { startTime: 1, endTime: 3, text: first },
+    { startTime: 5, endTime: 7, text: second }
+  ]);
+  for (const crossContext of [false, true]) {
+    await t.test(crossContext ? 'requires two cues for duplicate preloads' : 'prefers the current copy', async () => {
+      const wantedKey = `zh_episode-${crossContext ? 'A' : 'B'}_current`;
+      const entry = (videoId, requestTime) => ({
+        ...rawEntry(raw),
+        language: 'zh',
+        requestInfo: { requestTime, sessionIdAtRequest: `watch-${videoId}`, derivedSubtitleVideo: { videoId: `episode-${videoId}` } }
+      });
+      const entries = {
+        [wantedKey]: entry(crossContext ? 'A' : 'B', 1),
+        'zh_episode-A_duplicate': entry('A', 2)
+      };
+      const { DOMOverlapMatcher } = await loadMatcher(() => context);
+      const matcher = new DOMOverlapMatcher({ readRawPool: async () => ({ ok: true, value: { entries } }) });
+      const sample = (text, timestamp) => matcher.runMatchOnce('zh-Hant', {
+        domSample: { text, normalizedText: text, timestamp, videoId: context.videoId, epoch: context.epoch }
+      });
+      const result = await sample(first, 2);
+      if (crossContext) {
+        assert.equal(result.matched, false);
+        delete entries['zh_episode-A_duplicate'];
+        assert.equal((await sample(second, 6)).result?.cacheKey, wantedKey);
+      } else {
+        assert.equal(result.result?.cacheKey, wantedKey);
+      }
+    });
+  }
+});
+
 test('an overlapping TTML cue cannot make the same native line confirm a previous-episode pack twice', async () => {
   const context = { videoId: 'episode-B', sessionId: 'watch-B', epoch: 2, state: 'ready' };
   const text = '我們一起出發吧';

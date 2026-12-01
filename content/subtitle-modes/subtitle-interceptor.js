@@ -1962,7 +1962,8 @@ class SubtitleInterceptor {
     if (role === 'secondary') return this.ensureSecondaryTrackAvailable(options);
     if (!options.nativeWork) return this.runNativeTrackWork('primary', nativeWork =>
       this.ensureLanguageAvailable(languageCode, role, { ...options, nativeWork }));
-    const isCurrent = () => this.isNativeWorkCurrent(options.nativeWork);
+    const isCurrent = () => this.isNativeWorkCurrent(options.nativeWork) &&
+      (!options.expectedNativeTrack || this.primaryLanguage === languageCode);
     if (!isCurrent()) return { success: false, reason: 'stale-native-work' };
     const startedAt = Date.now();
     const context = this.getCurrentPlaybackContext();
@@ -1995,7 +1996,9 @@ class SubtitleInterceptor {
       });
     }
 
-    const cached = await this.tryLoadLanguageFromCaches(languageCode, role, 'initial-cache-check', isCurrent);
+    const rawPool = await this.getTtmlAcquisitionIngress().readRawPool();
+    if (!isCurrent()) return { success: false, reason: 'stale-native-work' };
+    const cached = await this.tryLoadLanguageFromCaches(languageCode, role, 'initial-cache-check', isCurrent, rawPool);
     if (!isCurrent()) return { success: false, reason: 'stale-native-work' };
     if (cached) {
       return this.setLanguageAcquisitionResult(role, {
@@ -2023,7 +2026,28 @@ class SubtitleInterceptor {
 
     const currentLanguage = await this.getCurrentNetflixLanguage();
     if (!isCurrent()) return { success: false, reason: 'stale-native-work' };
+    if (options.expectedNativeTrack) {
+      if (!this.sameNetflixTrack(currentLanguage, options.expectedNativeTrack) ||
+          !this.matchesLanguageForAcquisition(currentLanguage?.code, languageCode)) {
+        return { success: false, reason: 'stale-primary-refresh' };
+      }
+      options.nativeWork.startTrack = options.expectedNativeTrack;
+    }
+    if (this.isLanguageSlotReady(languageCode, 'primary')) {
+      return this.setLanguageAcquisitionResult(role, { success: true, languageCode, source: 'already-ready' });
+    }
+
     const currentMatchesTarget = this.matchesLanguageForAcquisition(currentLanguage?.code, languageCode);
+    if (this.isActive && currentMatchesTarget && !currentLanguage.isNoneTrack && !currentLanguage.isForcedNarrative &&
+        this.hasRawTTMLCandidate(rawPool, languageCode, { allowGenericFallback: true })) {
+      this.tryStartPrimaryDiscovery('early-load-intercepted');
+      const discovery = this.primaryDiscovery;
+      if (discovery.state === 'started' || discovery.state === 'collecting') {
+        // Netflix 正顯示目標原生軌，讓預載候選先通過原有 DOM 證據，避免刷新暫切到其他語言。
+        discovery.deferredRefresh = { languageCode, track: Object.freeze({ ...currentLanguage }) };
+        return { success: false, reason: 'deferred-primary-dom-confirmation' };
+      }
+    }
     const trackAcquisition = currentMatchesTarget ?
       await this.refreshLanguageTrack(languageCode, role, currentLanguage, options) :
       await this.switchLanguageAndWait(languageCode, role, {
@@ -2220,12 +2244,12 @@ class SubtitleInterceptor {
     return this.hasRawTTMLCandidate(result, languageCode);
   }
 
-  hasRawTTMLCandidate(result, languageCode) {
+  hasRawTTMLCandidate(result, languageCode, languageMatchOptions) {
     if (!result?.ok) return false;
     return Object.values(result.value.entries).some(data => {
       const sessionId = data?.requestInfo?.sessionIdAtRequest || data?.requestInfo?.playbackSnapshot?.sessionId;
       return (!sessionId || (typeof sessionId === 'string' && sessionId.startsWith('watch-'))) &&
-        this.matchesLanguageForAcquisition(data?.language, languageCode);
+        this.matchesLanguageForAcquisition(data?.language, languageCode, languageMatchOptions);
     });
   }
 
@@ -3764,6 +3788,14 @@ class SubtitleInterceptor {
         matchAttemptCount: this.primaryDiscovery.matchAttemptCount,
         lastFailureReason: this.primaryDiscovery.lastFailureReason
       });
+      const refresh = this.primaryDiscovery.deferredRefresh;
+      if (refresh && this.isActive && refresh.languageCode === this.primaryLanguage) {
+        // 沿用 discovery 本身的逾時，只在相同播放世代與原生軌仍有效時重試取得。
+        delete this.primaryDiscovery.deferredRefresh;
+        this.ensureLanguageAvailable(refresh.languageCode, 'primary', { expectedNativeTrack: refresh.track }).catch(error => {
+          this.log('等待原生字幕比對逾時後，重新取得主要字幕失敗:', error);
+        });
+      }
     } else if (reason === 'primary-ready') {
       this.primaryDiscovery.state = 'aborted';
       this.recordDebugEvent('PRIMARY_READY', {

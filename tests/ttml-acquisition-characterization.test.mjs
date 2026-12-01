@@ -1556,6 +1556,67 @@ test('primary discovery renders a preloaded generic track only after confirming 
   assert.equal(harness.playbackCalls().some(call => call.variant.startsWith('switch-')), false);
 });
 
+test('primary acquisition leaves the native track on the requested language while a preloaded candidate awaits confirmation', async t => {
+  const harness = await createTTMLHarness({ realDomMatcher: true });
+  t.after(() => harness.stop());
+  const interceptor = harness.interceptor();
+  interceptor.isActive = true;
+  interceptor.applyDualSubtitleEnabled(false);
+  interceptor.sleep = async () => {};
+  interceptor.waitForInterception = async () => ({ matched: false, reason: 'timeout' });
+  const target = { code: 'zh-Hant', trackId: 'zh-track' };
+  const text = '這是新一集的第一句字幕';
+  const next = '這是新一集的第二句字幕';
+  const key = harness.capture({ videoId: 'episode-A', language: 'zh', text: JSON.stringify([
+    { startTime: 0, endTime: 2, text },
+    { startTime: 4, endTime: 6, text: next }
+  ]) });
+  harness.switchPlayback('episode-B');
+  await harness.changeContext({ currentTrack: target });
+  harness.setPlaybackResult('current-language', { ok: true, value: { variant: 'current-language', language: target } });
+
+  const first = await interceptor.ensureLanguageAvailable('zh-Hant', 'primary');
+  assert.equal(first.reason, 'deferred-primary-dom-confirmation');
+  assert.equal(harness.playbackCalls().some(call => call.variant.startsWith('switch-')), false);
+  assert.equal(harness.readiness().primary.ready, false);
+
+  harness.setNativeSubtitleText(text);
+  await interceptor.tryPrimaryDiscoveryMatch();
+  assert.equal(harness.readiness().primary.ready, false);
+  harness.setTimestamp(5);
+  harness.setNativeSubtitleText(next);
+  await interceptor.tryPrimaryDiscoveryMatch();
+  assert.equal(harness.readiness().primary.cacheKey, key);
+  assert.equal(harness.playbackCalls().some(call => call.variant.startsWith('switch-')), false);
+});
+
+test('expired primary discovery refreshes only if playback is still on the original native track', async t => {
+  for (const trackChanged of [false, true]) {
+    await t.test(trackChanged ? 'preserves a native track chosen in the meantime' : 'retries with the previous native-track strategy', async t => {
+      const harness = await createTTMLHarness({ prepareSecondary: false });
+      t.after(() => harness.stop());
+      const interceptor = harness.interceptor();
+      interceptor.isActive = true;
+      interceptor.sleep = async () => {};
+      interceptor.waitForInterception = async () => ({ matched: false, reason: 'timeout' });
+      const target = { code: 'zh-Hant', trackId: 'zh-track' };
+      const selectNative = language => harness.setPlaybackResult('current-language', {
+        ok: true, value: { variant: 'current-language', language }
+      });
+      selectNative(target);
+      harness.capture({ videoId: 'episode-A', language: 'zh', text: '尚待驗證的繁體中文字幕' });
+      assert.equal((await interceptor.ensureLanguageAvailable('zh-Hant', 'primary')).reason, 'deferred-primary-dom-confirmation');
+      if (trackChanged) selectNative({ code: 'en', trackId: 'en-track' });
+
+      harness.advanceClock(240001);
+      assert.equal(interceptor.checkDiscoveryStopConditions(), true);
+      await harness.settleRuntime();
+      const setters = harness.playbackCalls().filter(call => call.variant === 'switch-language');
+      assert.deepEqual(setters.map(call => call.payload.languageCode), trackChanged ? [] : ['en', 'zh-Hant']);
+    });
+  }
+});
+
 test('primary discovery discards a match that settles during a transition and keeps sampling', async t => {
   const harness = await createTTMLHarness({ domMatchResult: { matched: false, failureReason: 'no-match' } });
   t.after(() => harness.stop());
