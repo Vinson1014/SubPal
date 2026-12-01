@@ -2316,9 +2316,9 @@ class SubtitleInterceptor {
     return 'primary';
   }
 
-  async switchNetflixLanguage(languageCode, reason, nativeWork = null) {
+  async switchNetflixLanguage(languageCode, reason, nativeWork = null, primaryInterception = null) {
     if (!nativeWork) return this.runNativeTrackWork('primary', work =>
-      this.switchNetflixLanguage(languageCode, reason, work), false);
+      this.switchNetflixLanguage(languageCode, reason, work, primaryInterception), false);
     this.recordDebugEvent('LANGUAGE_ACQUISITION_SWITCH_LANGUAGE', {
       languageCode,
       reason
@@ -2330,7 +2330,15 @@ class SubtitleInterceptor {
       throw new Error(this.getPlaybackFailureCode(switchResult, `switch-language-failed-${languageCode}`));
     }
 
-    await this.sleep(600);
+    if (!primaryInterception) {
+      // 刷新時暫切離目標軌，仍須留時間讓 Netflix 套用切換。
+      await this.sleep(600);
+    } else if (!this.isPrimarySubtitleSlotReady(languageCode)) {
+      const settle = this.sleep(600);
+      await Promise.race([settle, primaryInterception]);
+      // 攔截事件本身不代表 TTML 已通過解析並進入目前的主要字幕槽。
+      if (this.isNativeWorkCurrent(nativeWork) && !this.isPrimarySubtitleSlotReady(languageCode)) await settle;
+    }
     return switchResult;
   }
 
@@ -2348,7 +2356,7 @@ class SubtitleInterceptor {
 
     const waitPromise = this.waitForInterception(languageCode, timeoutMs, null, role);
     try {
-      await this.switchNetflixLanguage(languageCode, reason, options.nativeWork);
+      await this.switchNetflixLanguage(languageCode, reason, options.nativeWork, waitPromise);
     } catch (error) {
       this.clearAcquisitionWaiters('switch-language-failed', role);
       if (!isCurrent()) return { ready: false, reason: 'stale-native-work' };

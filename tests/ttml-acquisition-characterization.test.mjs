@@ -2787,6 +2787,94 @@ test('real coordinator DOM emergency and page-script-unavailable transitions cle
   }
 });
 
+test('primary switch finishes before the settle delay only after the setter and current TTML are ready', async t => {
+  for (const arrivesBeforeAck of [true, false]) {
+    await t.test(arrivesBeforeAck ? 'TTML before setter acknowledgement' : 'TTML after setter acknowledgement', async t => {
+      const harness = await createTTMLHarness({ prepareSecondary: false });
+      t.after(() => harness.stop());
+      const interceptor = harness.interceptor();
+      interceptor.applyDualSubtitleEnabled(false);
+      let acknowledge;
+      const setter = new Promise(resolve => { acknowledge = resolve; });
+      harness.setPlaybackResult('switch-language', () => setter);
+      const acknowledgedTrack = { ok: true, value: { variant: 'switch-language', language: {
+        code: 'zh-Hant', trackId: 'zh-track'
+      } } };
+      let finishDelay;
+      let delayStarted = false;
+      const delay = new Promise(resolve => { finishDelay = resolve; });
+      interceptor.sleep = ms => {
+        assert.equal(ms, 600);
+        delayStarted = true;
+        return delay;
+      };
+      const capture = videoId => harness.capture({ videoId, language: 'zh-Hant', text: 'Primary cue' });
+      const restores = () => harness.playbackCalls().filter(call => call.variant === 'switch-track')
+        .map(call => call.payload.trackId);
+
+      let result;
+      const acquisition = interceptor.switchLanguageAndWait('zh-Hant', 'primary', { timeoutMs: 1000 })
+        .then(value => { result = value; });
+      try {
+        await harness.settleRuntime();
+        assert.ok(harness.playbackCalls().some(call => call.variant === 'switch-language'));
+        if (arrivesBeforeAck) {
+          capture('episode-A');
+          await harness.settleRuntime();
+          assert.equal(harness.readiness().primary.ready, true);
+          assert.deepEqual(restores(), [], 'TTML alone cannot release the pending setter');
+        }
+
+        acknowledge(acknowledgedTrack);
+        if (!arrivesBeforeAck) {
+          await harness.settleRuntime();
+          assert.equal(delayStarted, true);
+          capture('episode-B');
+          await harness.settleRuntime();
+          assert.equal(harness.readiness().primary.ready, false);
+          assert.deepEqual(restores(), [], 'TTML from another episode cannot release the wait');
+          capture('episode-A');
+        }
+        await harness.settleRuntime();
+        assert.equal(result?.ready, true, 'verified TTML should release the native sequence before the delay');
+        assert.deepEqual(restores(), ['en-track']);
+      } finally {
+        acknowledge(acknowledgedTrack);
+        finishDelay();
+        await acquisition;
+      }
+    });
+  }
+});
+
+test('an accepted but empty primary TTML does not bypass track settling', async t => {
+  const harness = await createTTMLHarness({ prepareSecondary: false, realDomMatcher: true });
+  t.after(() => harness.stop());
+  const interceptor = harness.interceptor();
+  interceptor.applyDualSubtitleEnabled(false);
+  let finishDelay;
+  const delay = new Promise(resolve => { finishDelay = resolve; });
+  interceptor.sleep = () => delay;
+  let result;
+  const acquisition = interceptor.switchLanguageAndWait('zh-Hant', 'primary', { timeoutMs: 1000 })
+    .then(value => { result = value; });
+  try {
+    await harness.settleRuntime();
+    harness.capture({ videoId: 'episode-A', language: 'zh-Hant', text: '[]' });
+    await harness.settleRuntime();
+    assert.equal(harness.readiness().primary.ready, false);
+    assert.equal(interceptor.acquisitionWaiters.size, 0, 'the interception waiter matched the empty TTML');
+    assert.equal(result, undefined);
+    assert.equal(harness.playbackCalls().some(call => call.variant === 'switch-track'), false);
+  } finally {
+    finishDelay();
+    await acquisition;
+  }
+  assert.equal(result.ready, false);
+  assert.deepEqual(harness.playbackCalls().filter(call => call.variant === 'switch-track').map(call => call.payload.trackId),
+    ['en-track']);
+});
+
 test('new context releases an old primary interception wait without clearing primary data or delaying the native queue', async () => {
   const harness = await createTTMLHarness();
   const interceptor = harness.interceptor();
