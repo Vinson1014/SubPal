@@ -163,6 +163,7 @@ function responseFor(variant) {
     case 'original-language': return { originalLanguage: {
       status: 'resolved', reason: 'native-audio-language', baseLanguage: 'ja', languages: ['ja', 'ja-JP']
     } };
+    case 'active-secondary-ttml': return { track: track(), rawContent: '<tt xml:lang="en"/>' };
     case 'switch-language':
     case 'switch-track': return { language: track() };
     case 'jump-to-timecode': return { status: 'partial' };
@@ -221,6 +222,7 @@ test('Given the allowlisted playback variants When parsed Then each has exactly 
     intent('available-languages', {}),
     intent('current-language', {}),
     intent('original-language', {}),
+    intent('active-secondary-ttml', { languageCode: 'en', trackId: 'track-en' }),
     intent('switch-language', { languageCode: 'zh-Hant' }),
     intent('switch-track', { trackId: 12 }),
     intent('jump-to-timecode', {
@@ -280,6 +282,9 @@ test('Given malformed, hostile, or non-own playback data When parsed or performe
     { variant: 'switch-language', payload: { languageCode: 'en', extra: true }, expected: expected() },
     { variant: 'switch-track', payload: { trackId: -1 }, expected: expected() },
     { variant: 'switch-track', payload: { trackId: 1.5 }, expected: expected() },
+    intent('active-secondary-ttml', { languageCode: 'en' }),
+    intent('active-secondary-ttml', { languageCode: 'en', trackId: '' }),
+    intent('active-secondary-ttml', { languageCode: 'en', trackId: 'track-en', url: 'unused' }),
     { variant: 'jump-to-timecode', payload: { targetTimestamp: -1, controlId: 'a', requestId: 'b', issuedAt: 1 }, expected: expected() },
     { variant: 'jump-to-timecode', payload: { targetTimestamp: 1, controlId: 'a', requestId: 'b', issuedAt: 1, requireRecommendationExit: 'yes' }, expected: expected() },
     { variant: 'jump-to-timecode', payload: { targetTimestamp: 1, controlId: 'a', requestId: 'b', issuedAt: 1, extra: true }, expected: expected() },
@@ -392,6 +397,7 @@ test('Given each context-bound playback variant When it succeeds Then it checks 
     ['available-languages', {}, 3000],
     ['current-language', {}, 3000],
     ['original-language', {}, 3000],
+    ['active-secondary-ttml', { languageCode: 'en', trackId: 'track-en' }, 3000],
     ['switch-language', { languageCode: 'en' }, 10000],
     ['switch-track', { trackId: 'track-a' }, 10000],
     ['jump-to-timecode', { targetTimestamp: 15, controlId: 'control-a', requestId: 'request-a', issuedAt: 99 }, 3000]
@@ -564,6 +570,7 @@ test('Given page responses with extra secrets or debug data When Playback projec
     ['available-languages', {}],
     ['current-language', {}],
     ['original-language', {}],
+    ['active-secondary-ttml', { languageCode: 'en', trackId: 'track-en' }],
     ['switch-language', { languageCode: 'en' }],
     ['switch-track', { trackId: 'track-en' }],
     ['jump-to-timecode', { targetTimestamp: 10, controlId: 'control-a', requestId: 'request-a', issuedAt: 4 }]

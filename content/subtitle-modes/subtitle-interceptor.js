@@ -755,6 +755,21 @@ class SubtitleInterceptor {
     return result?.error?.code || fallback;
   }
 
+  captureActivePlayerTtml({ track, rawContent }, context) {
+    const language = track.code;
+    this.getTtmlAcquisitionIngress().capture({
+      source: 'netflix-page-script',
+      cacheKey: `${language}_${context.videoId}_active=${encodeURIComponent(track.trackId)}`,
+      language, rawContent,
+      requestInfo: {
+        source: 'active-player-track',
+        sessionIdAtRequest: context.sessionId,
+        currentTrackAtRequest: track,
+        derivedSubtitleVideo: { videoId: context.videoId, confidence: 'high', reason: 'active-player-only' }
+      }
+    });
+  }
+
   // 等待播放器準備就緒（簡化版本，假設播放器助手已在 initialization-manager 中初始化）
   async waitForPlayerReady() {
     this.log('檢查播放器準備狀態...');
@@ -1938,6 +1953,14 @@ class SubtitleInterceptor {
             await this.switchOwnedNetflixTrack(nativeWork, 'switch-secondary-language', { languageCode: selected.code, excludedTrackIds: [...excludedTrackIds] });
           if (!isSelectedCurrent()) return { success: false, reason: 'stale-secondary-acquisition' };
           if (!result?.ok || !this.sameNetflixTrack(result.value.language, selected)) continue;
+          const loaded = await this.tryLoadActiveSecondaryTtml(selected, nativeWork.context, isSelectedCurrent);
+          if (!isSelectedCurrent()) return { success: false, reason: 'stale-secondary-acquisition' };
+          if (loaded) {
+            if (selected.degraded) this.recordDebugEvent('SECONDARY_TRACK_DEGRADED', selected);
+            return this.setLanguageAcquisitionResult('secondary', {
+              success: true, languageCode: selected.code, source: 'active-player-track', selectedTrack: selected
+            });
+          }
         }
         if (hasRawCandidate && await this.trySecondaryDomRecovery('cached-ttml', { nativeWork, hasRawCandidate })) {
           if (!isSelectedCurrent()) return { success: false, reason: 'stale-secondary-acquisition' };
@@ -1964,6 +1987,24 @@ class SubtitleInterceptor {
     return this.setLanguageAcquisitionResult('secondary', {
       success: false, languageCode, reason: 'switch-track-timeout', selectedTrack: this.selectedSecondaryTrack
     });
+  }
+
+  async tryLoadActiveSecondaryTtml(selected, context, isCurrent) {
+    const { code: languageCode, trackId } = selected;
+    if (trackId == null || this.isLanguageSlotReady(languageCode, 'secondary')) return false;
+
+    const active = await this.performPlayback('active-secondary-ttml', { languageCode, trackId }, context);
+    if (!isCurrent() || !active?.ok || active.value.track.code !== languageCode ||
+        active.value.track.trackId !== trackId) return false;
+
+    // 跨訊息回應期間使用者可能換軌，即使影片和播放世代未變也須再核對。
+    const current = await this.performPlayback('current-language', {}, context);
+    if (!isCurrent() || !current?.ok || current.value.language?.code !== languageCode ||
+        current.value.language.trackId !== trackId || this.isLanguageSlotReady(languageCode, 'secondary')) return false;
+
+    // 直接讀取若無法解析出可用字幕，不應喚醒網路攔截 waiter。
+    this.captureActivePlayerTtml(active.value, context);
+    return this.isLanguageSlotReady(languageCode, 'secondary');
   }
 
   async ensureLanguageAvailable(languageCode, role, options = {}) {
@@ -2037,18 +2078,7 @@ class SubtitleInterceptor {
       if (!isCurrent()) return { success: false, reason: 'stale-native-work' };
       if (active?.ok && this.primaryLanguage === languageCode && active.value.track.code === languageCode &&
           (!options.expectedNativeTrack || this.sameNetflixTrack(active.value.track, options.expectedNativeTrack))) {
-        const { track, rawContent } = active.value;
-        const cacheKey = `${languageCode}_${context.videoId}_active=${encodeURIComponent(track.trackId)}`;
-        this.getTtmlAcquisitionIngress().capture({
-          source: 'netflix-page-script',
-          cacheKey, language: languageCode, rawContent,
-          requestInfo: {
-            source: 'active-player-track',
-            sessionIdAtRequest: context.sessionId,
-            currentTrackAtRequest: track,
-            derivedSubtitleVideo: { videoId: context.videoId, confidence: 'high', reason: 'active-player-only' }
-          }
-        });
+        this.captureActivePlayerTtml(active.value, context);
         if (this.isPrimarySubtitleSlotReady(languageCode, context)) {
           return this.setLanguageAcquisitionResult(role, {
             success: true, languageCode, source: 'active-player-track', durationMs: Date.now() - startedAt

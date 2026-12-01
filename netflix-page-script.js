@@ -2506,6 +2506,7 @@
     'current-language': new Set(),
     'original-language': new Set(),
     'active-primary-ttml': new Set(['languageCode']),
+    'active-secondary-ttml': new Set(['languageCode', 'trackId']),
     'switch-language': new Set(['languageCode']),
     'switch-secondary-language': new Set(['languageCode', 'excludedTrackIds']),
     'switch-track': new Set(['trackId']),
@@ -2656,12 +2657,12 @@
     const requiredKeys = variant === 'jump-to-timecode' ? PRIVATE_JUMP_REQUIRED_KEYS : PRIVATE_PLAYBACK_VARIANTS[variant];
     const payload = strictPrivateRecord(value, PRIVATE_PLAYBACK_VARIANTS[variant], requiredKeys);
     if (!payload) return null;
-    if ((variant === 'switch-language' || variant === 'active-primary-ttml') &&
+    if ((variant === 'switch-language' || variant === 'active-primary-ttml' || variant === 'active-secondary-ttml') &&
         (typeof payload.languageCode !== 'string' || !payload.languageCode)) return null;
     if (variant === 'switch-secondary-language' && (typeof payload.languageCode !== 'string' || !payload.languageCode ||
       !Array.isArray(payload.excludedTrackIds) || !payload.excludedTrackIds.every(id =>
         typeof id === 'string' && id || Number.isInteger(id) && id >= 0))) return null;
-    if (variant === 'switch-track' && !(typeof payload.trackId === 'string' && payload.trackId ||
+    if ((variant === 'switch-track' || variant === 'active-secondary-ttml') && !(typeof payload.trackId === 'string' && payload.trackId ||
       Number.isInteger(payload.trackId) && payload.trackId >= 0)) return null;
     if (variant === 'jump-to-timecode' && (!Number.isFinite(payload.targetTimestamp) || payload.targetTimestamp < 0 ||
       typeof payload.controlId !== 'string' || !payload.controlId || typeof payload.requestId !== 'string' ||
@@ -2846,25 +2847,27 @@
     }
   }
 
-  function readActivePrimaryTtml(context, languageCode) {
+  function readActiveTrackTtml(context, { languageCode, trackId }, variant) {
     const matchesContext = snapshot => snapshot.pageUrlVideoId === context.videoId &&
       snapshot.playerApiVideoId === context.videoId && snapshot.movieId === context.videoId &&
       snapshot.selectedSessionId === context.sessionId && snapshot.sessionSelectionConfidence === 'high';
-    const unavailable = () => privateFail('domain-rejected', 'active-primary-ttml-unavailable');
+    const unavailable = () => privateFail('domain-rejected', `${variant}-unavailable`);
     try {
       const before = getPrivatePlaybackSnapshot();
       if (!matchesContext(before)) return privateFail('stale-context', 'page-context-mismatch');
-      const player = getNetflixPlayerAPI()?.videoPlayer?.getVideoPlayerBySessionId?.(context.sessionId);
-      const internalPlayer = player?.getInternalPlayer?.();
+      const getInternalPlayer = () => getNetflixPlayerAPI()?.videoPlayer
+        ?.getVideoPlayerBySessionId?.(context.sessionId)?.getInternalPlayer?.();
+      const internalPlayer = getInternalPlayer();
       const playback = internalPlayer?.playback;
-      const segmentVideoId = () => normalizeViewableId(internalPlayer?.segment?.movieId ?? internalPlayer?.segment?.id);
+      const segmentVideoId = internal => normalizeViewableId(internal?.segment?.movieId ?? internal?.segment?.id);
       const active = playback?.timedTextManager?.currentTrack;
       const track = projectPrivateTrack(active);
-      const downloadableId = normalizeViewableId(active?.downloadableId);
+      const downloadableId = active?.downloadableId;
       if (!track || track.code !== languageCode || track.trackId == null ||
+          (trackId !== undefined && track.trackId !== trackId) ||
           track.trackId !== before.currentTrack?.trackId || before.currentTrack.code !== languageCode ||
           track.isNoneTrack || track.isForcedNarrative || active.none || active.forced || active.isImageBased ||
-          !downloadableId || segmentVideoId() !== context.videoId) return unavailable();
+          !normalizeViewableId(downloadableId) || segmentVideoId(internalPlayer) !== context.videoId) return unavailable();
 
       // trackId 可跨集重複；目前集的清單必須真的持有這個帶下載身分的軌道物件。
       if (!subtitleInterceptor.getViewableTimedTextTracks(playback, context.videoId).includes(active)) return unavailable();
@@ -2876,10 +2879,13 @@
           (xmlLang !== languageCode && xmlLang !== languageCode.split('-')[0])) return unavailable();
 
       const after = getPrivatePlaybackSnapshot();
-      if (!matchesContext(after) || segmentVideoId() !== context.videoId ||
+      const currentInternalPlayer = getInternalPlayer();
+      if (!matchesContext(after) || segmentVideoId(currentInternalPlayer) !== context.videoId ||
+          currentInternalPlayer?.playback !== playback ||
           after.currentTrack?.trackId !== track.trackId || after.currentTrack.code !== track.code ||
           playback.timedTextManager?.currentTrack !== active ||
-          normalizeViewableId(active.downloadableId) !== downloadableId) return privateFail('stale-context', 'page-context-mismatch');
+          !subtitleInterceptor.getViewableTimedTextTracks(playback, context.videoId).includes(active) ||
+          active.downloadableId !== downloadableId) return privateFail('stale-context', 'page-context-mismatch');
       return privateOk({ track, rawContent });
     } catch {
       return unavailable();
@@ -2896,8 +2902,8 @@
       if (envelope.variant === 'original-language') {
         return dispatchPrivateOriginalLanguage(envelope.context);
       }
-      if (envelope.variant === 'active-primary-ttml') {
-        return readActivePrimaryTtml(envelope.context, envelope.payload.languageCode);
+      if (envelope.variant === 'active-primary-ttml' || envelope.variant === 'active-secondary-ttml') {
+        return readActiveTrackTtml(envelope.context, envelope.payload, envelope.variant);
       }
       if (!privateContextMatches(getPrivatePlaybackSnapshot(), envelope.context)) {
         return privateFail('stale-context', 'page-context-mismatch');

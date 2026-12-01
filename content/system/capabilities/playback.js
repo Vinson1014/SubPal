@@ -16,6 +16,7 @@ const VARIANTS = Object.freeze({
   'current-language': { payloadKeys: EMPTY_KEYS, deadlineMs: 3000, contextBound: true },
   'original-language': { payloadKeys: EMPTY_KEYS, deadlineMs: 3000, contextBound: true },
   'active-primary-ttml': { payloadKeys: new Set(['languageCode']), deadlineMs: 3000, contextBound: true },
+  'active-secondary-ttml': { payloadKeys: new Set(['languageCode', 'trackId']), deadlineMs: 3000, contextBound: true },
   'switch-language': { payloadKeys: new Set(['languageCode']), deadlineMs: 10000, contextBound: true },
   'switch-secondary-language': { payloadKeys: new Set(['languageCode', 'excludedTrackIds']), deadlineMs: 10000, contextBound: true },
   'switch-track': { payloadKeys: new Set(['trackId']), deadlineMs: 10000, contextBound: true },
@@ -92,14 +93,14 @@ function parsePayload(variant, value) {
   const definition = VARIANTS[variant];
   const payload = strictOwnRecord(value, definition.payloadKeys, definition.requiredPayloadKeys ?? definition.payloadKeys);
   if (!payload) return null;
-  if ((variant === 'switch-language' || variant === 'active-primary-ttml') &&
+  if ((variant === 'switch-language' || variant === 'active-primary-ttml' || variant === 'active-secondary-ttml') &&
       !isNonEmptyString(payload.languageCode)) return null;
   if (variant === 'switch-secondary-language') {
     const ids = strictOwnArray(payload.excludedTrackIds);
     if (!isNonEmptyString(payload.languageCode) || !ids || !ids.every(id =>
       isNonEmptyString(id) || (Number.isInteger(id) && id >= 0))) return null;
   }
-  if (variant === 'switch-track' && !(isNonEmptyString(payload.trackId) ||
+  if ((variant === 'switch-track' || variant === 'active-secondary-ttml') && !(isNonEmptyString(payload.trackId) ||
     (Number.isInteger(payload.trackId) && payload.trackId >= 0))) return null;
   if (variant === 'jump-to-timecode' &&
     (!Number.isFinite(payload.targetTimestamp) || payload.targetTimestamp < 0 ||
@@ -250,7 +251,7 @@ function projectSuccess(variant, value) {
     const projected = languages?.map(projectTrack);
     return projected && projected.every(Boolean) ? ok({ variant, languages: projected }) : null;
   }
-  if (variant === 'active-primary-ttml') {
+  if (variant === 'active-primary-ttml' || variant === 'active-secondary-ttml') {
     const keys = new Set(['track', 'rawContent']);
     const outcome = strictOwnRecord(value, keys, keys);
     const track = outcome && projectTrack(outcome.track);

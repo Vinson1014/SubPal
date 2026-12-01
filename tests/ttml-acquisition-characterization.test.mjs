@@ -51,7 +51,7 @@ async function createSyntheticModule(context, identifier, exports) {
 
 async function createTTMLHarness({
   prepareSecondary = true, domSample = null, domMatchResult = null, realContextPoll = false,
-  realDomMatcher = false, runtimeImportGate = null
+  realDomMatcher = false, runtimeImportGate = null, parseRawSubtitle = null
 } = {}) {
   let context = createPlaybackContext('episode-A', 1);
   let currentTimestamp = 1;
@@ -159,6 +159,7 @@ async function createTTMLHarness({
   });
   const parser = await createSyntheticModule(sandbox, 'subtitle-parser.js', {
     parseSubtitle(rawContent) {
+      if (parseRawSubtitle) return parseRawSubtitle(rawContent);
       return {
         subtitles: realDomMatcher && rawContent.startsWith('[') ?
           JSON.parse(rawContent) : [{ startTime: 0, endTime: 60, text: rawContent }],
@@ -1803,6 +1804,108 @@ test('primary acquisition can use the current viewable’s active TTML before an
     return body;
   } });
   assert.equal((await read()).error?.kind, 'stale-context');
+});
+
+test('secondary acquisition reads only the newly selected track’s internal TTML and keeps the existing fallback and restore', async t => {
+  for (const scenario of ['internal hit', 'missing TTML', 'empty parse', 'foreign track object', 'downloadable changed',
+    'user switched during setter', 'user switched before delivery', 'episode changed before delivery', 'epoch changed before delivery']) {
+    await t.test(scenario, async t => {
+      const body = '<tt xml:lang="en"><body><p begin="0s" end="2s">Selected subtitles</p></body></tt>';
+      const harness = await createTTMLHarness({
+        prepareSecondary: false,
+        parseRawSubtitle: scenario === 'empty parse' ? rawContent => ({
+          subtitles: rawContent === body ? [] : [{ startTime: 0, endTime: 60, text: rawContent }], regionConfigs: {}
+        }) : null
+      });
+      t.after(() => harness.stop());
+      const interceptor = harness.interceptor();
+      const videoId = '81234567';
+      const context = { videoId, sessionId: `watch-${videoId}`, epoch: 1 };
+      await harness.changeContext(context);
+      interceptor.applyDualSubtitleEnabled(false);
+      const primaryKey = harness.capture({ videoId, language: 'zh-Hant', text: 'primary' });
+      interceptor.applyDualSubtitleEnabled(true);
+
+      const target = { bcp47: 'en', trackId: 'en-track', rawTrackType: 'SUBTITLES', downloadableId: '12895' };
+      const primary = { ...target, bcp47: 'zh-Hant', trackId: 'zh-track' };
+      const user = { ...target, trackId: 'user-en-cc', downloadableId: '12896' };
+      let selectNative;
+      const timedTextManager = { currentTrack: primary };
+      const viewable = { movieId: Number(videoId), tracks: { audioTrack: {
+        timedTextTrackList: [primary, scenario === 'foreign track object' ? { ...target, downloadableId: '12894' } : target, user]
+      } } };
+      const playback = { timedTextManager, playbackViewablesDataByMovieId: new Map([[Number(videoId), viewable]]) };
+      let internalReads = 0;
+      target.subsManager = { manager: { _stream: { get _ttml() {
+        internalReads += 1;
+        if (scenario === 'downloadable changed') target.downloadableId = '12895:replaced';
+        return scenario === 'missing TTML' ? undefined : body;
+      } } } };
+      user.subsManager = target.subsManager;
+      const page = createPrivatePlaybackPage({
+        context, tracks: [primary, target, user], startingTrack: primary,
+        readInternalPlayer: () => ({ segment: { movieId: Number(videoId) }, playback }),
+        async afterSet(track, select) {
+          selectNative = value => { select(value); timedTextManager.currentTrack = value; };
+          selectNative(track);
+          if (track === target) {
+            assert.ok([...interceptor.acquisitionWaiters.values()].some(waiter => waiter.trackId === target.trackId));
+            if (scenario === 'user switched during setter') selectNative(user);
+          }
+        }
+      });
+      for (const variant of ['current-language', 'switch-track']) {
+        harness.setPlaybackResult(variant, input => page.perform(input.variant, input.payload, input.expected));
+      }
+      let readResult;
+      let fallbackKey;
+      let waiterResult;
+      const waitForInterception = interceptor.waitForInterception.bind(interceptor);
+      interceptor.waitForInterception = async (...args) => {
+        waiterResult = await waitForInterception(...args);
+        return waiterResult;
+      };
+      const captureFallback = () => {
+        fallbackKey = harness.capture({ videoId, language: 'en', text: 'intercepted', trackId: target.trackId });
+      };
+      harness.setPlaybackResult('active-secondary-ttml', async input => {
+        assert.deepEqual(JSON.parse(JSON.stringify(input.payload)), { languageCode: 'en', trackId: 'en-track' });
+        readResult = await page.perform(input.variant, input.payload, input.expected);
+        if (scenario === 'user switched before delivery') selectNative(user);
+        if (scenario === 'episode changed before delivery') harness.switchPlayback('81234568', { keepSession: true });
+        if (scenario === 'epoch changed before delivery') await harness.changeContext({ epoch: 2 });
+        if (scenario === 'missing TTML') captureFallback();
+        if (scenario === 'empty parse') setImmediate(captureFallback);
+        return readResult;
+      });
+
+      const result = await interceptor.ensureSecondaryTrackAvailable({ timeoutMs: 40 });
+      const direct = scenario === 'internal hit';
+      const fallback = scenario === 'missing TTML' || scenario === 'empty parse';
+      const contextChanged = scenario.includes('changed before delivery');
+      const userChanged = scenario.startsWith('user switched');
+      assert.equal(result.success, direct || fallback);
+      assert.equal(result.source, direct ? 'active-player-track' : fallback ? 'track-switch' : undefined);
+      assert.equal(harness.readiness().secondary.ready, direct || fallback);
+      if (direct) {
+        assert.equal(harness.readiness().secondary.trackId, 'en-track');
+        assert.equal(harness.render().secondaryText, body);
+        assert.deepEqual(await harness.readPageRawCacheKeys(), [primaryKey]);
+        assert.equal(waiterResult.reason, 'secondary-track-attempt-finished');
+      }
+      if (fallback) {
+        assert.equal(harness.readiness().secondary.cacheKey, fallbackKey);
+        assert.equal(waiterResult.matched, true);
+      }
+      if (scenario === 'empty parse') assert.ok(interceptor.debugEvents.some(event => event.type === 'RAW_TTML_PARSE_EMPTY'));
+      assert.equal(readResult?.ok, direct || contextChanged || scenario === 'empty parse' || scenario === 'user switched before delivery');
+      if (scenario === 'foreign track object' || scenario === 'user switched during setter') assert.equal(internalReads, 0);
+      assert.deepEqual(page.mutations, userChanged || contextChanged ? ['en-track'] : ['en-track', 'zh-track']);
+      assert.equal(page.current(), userChanged ? user : contextChanged ? target : primary);
+      if (!contextChanged) assert.equal(harness.readiness().primary.cacheKey, primaryKey);
+      assert.equal(interceptor.acquisitionWaiters.size, 0);
+    });
+  }
 });
 
 test('primary acquisition leaves the native track on the requested language while a preloaded candidate awaits confirmation', async t => {
