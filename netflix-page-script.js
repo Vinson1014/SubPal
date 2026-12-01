@@ -879,18 +879,21 @@
       return candidate;
     }
 
-    // 只讀已綁定 movieId 的軌道清單。簽名 URL 只在此比對，不用來推導內容 ID。
-    findPrefetchTrack(playback, viewableId, requestUrl) {
+    getViewableTimedTextTracks(playback, viewableId) {
       const directory = playback?.playbackViewablesDataByMovieId;
       const viewable = directory?.get?.(Number(viewableId)) ?? directory?.get?.(viewableId);
       if (!viewable || String(viewable.movieId ?? viewable.mainViewableId) !== viewableId) return [];
-      const tracks = [
+      return [
         viewable.tracks?.timedTextTrack,
         ...(viewable.tracks?.audioTrack?.timedTextTrackList ?? []),
         ...(viewable.parsedManifest?.audioTrackList ?? []).flatMap(audio => audio?.timedTextTrackList ?? [])
       ];
+    }
+
+    // 只讀已綁定 movieId 的軌道清單。簽名 URL 只在此比對，不用來推導內容 ID。
+    findPrefetchTrack(playback, viewableId, requestUrl) {
       const matches = new Map();
-      for (const track of tracks) {
+      for (const track of this.getViewableTimedTextTracks(playback, viewableId)) {
         if (!Array.isArray(track?.urls) || !track.urls.some(url => (url?.url ?? url) === requestUrl)) continue;
         const projected = projectPrivateTrack(track);
         // 保留模糊 match：若另一集也對應同一 URL，不能因這邊缺 trackId 就忽略。
@@ -2502,6 +2505,7 @@
     'available-languages': new Set(),
     'current-language': new Set(),
     'original-language': new Set(),
+    'active-primary-ttml': new Set(['languageCode']),
     'switch-language': new Set(['languageCode']),
     'switch-secondary-language': new Set(['languageCode', 'excludedTrackIds']),
     'switch-track': new Set(['trackId']),
@@ -2652,7 +2656,8 @@
     const requiredKeys = variant === 'jump-to-timecode' ? PRIVATE_JUMP_REQUIRED_KEYS : PRIVATE_PLAYBACK_VARIANTS[variant];
     const payload = strictPrivateRecord(value, PRIVATE_PLAYBACK_VARIANTS[variant], requiredKeys);
     if (!payload) return null;
-    if (variant === 'switch-language' && (typeof payload.languageCode !== 'string' || !payload.languageCode)) return null;
+    if ((variant === 'switch-language' || variant === 'active-primary-ttml') &&
+        (typeof payload.languageCode !== 'string' || !payload.languageCode)) return null;
     if (variant === 'switch-secondary-language' && (typeof payload.languageCode !== 'string' || !payload.languageCode ||
       !Array.isArray(payload.excludedTrackIds) || !payload.excludedTrackIds.every(id =>
         typeof id === 'string' && id || Number.isInteger(id) && id >= 0))) return null;
@@ -2841,6 +2846,46 @@
     }
   }
 
+  function readActivePrimaryTtml(context, languageCode) {
+    const matchesContext = snapshot => snapshot.pageUrlVideoId === context.videoId &&
+      snapshot.playerApiVideoId === context.videoId && snapshot.movieId === context.videoId &&
+      snapshot.selectedSessionId === context.sessionId && snapshot.sessionSelectionConfidence === 'high';
+    const unavailable = () => privateFail('domain-rejected', 'active-primary-ttml-unavailable');
+    try {
+      const before = getPrivatePlaybackSnapshot();
+      if (!matchesContext(before)) return privateFail('stale-context', 'page-context-mismatch');
+      const player = getNetflixPlayerAPI()?.videoPlayer?.getVideoPlayerBySessionId?.(context.sessionId);
+      const internalPlayer = player?.getInternalPlayer?.();
+      const playback = internalPlayer?.playback;
+      const segmentVideoId = () => normalizeViewableId(internalPlayer?.segment?.movieId ?? internalPlayer?.segment?.id);
+      const active = playback?.timedTextManager?.currentTrack;
+      const track = projectPrivateTrack(active);
+      const downloadableId = normalizeViewableId(active?.downloadableId);
+      if (!track || track.code !== languageCode || track.trackId == null ||
+          track.trackId !== before.currentTrack?.trackId || before.currentTrack.code !== languageCode ||
+          track.isNoneTrack || track.isForcedNarrative || active.none || active.forced || active.isImageBased ||
+          !downloadableId || segmentVideoId() !== context.videoId) return unavailable();
+
+      // trackId 可跨集重複；目前集的清單必須真的持有這個帶下載身分的軌道物件。
+      if (!subtitleInterceptor.getViewableTimedTextTracks(playback, context.videoId).includes(active)) return unavailable();
+      const rawContent = active.subsManager?.manager?._stream?._ttml;
+      if (typeof rawContent !== 'string') return unavailable();
+      const { isTTML, hasParagraphBegin, xmlLang } = subtitleInterceptor.classifyTTMLResponse(rawContent);
+      // 只授權通用根語言（如 zh）沿用已驗證軌道語言，不能把 zh-Hans 當成 zh-Hant。
+      if (!isTTML || !hasParagraphBegin ||
+          (xmlLang !== languageCode && xmlLang !== languageCode.split('-')[0])) return unavailable();
+
+      const after = getPrivatePlaybackSnapshot();
+      if (!matchesContext(after) || segmentVideoId() !== context.videoId ||
+          after.currentTrack?.trackId !== track.trackId || after.currentTrack.code !== track.code ||
+          playback.timedTextManager?.currentTrack !== active ||
+          normalizeViewableId(active.downloadableId) !== downloadableId) return privateFail('stale-context', 'page-context-mismatch');
+      return privateOk({ track, rawContent });
+    } catch {
+      return unavailable();
+    }
+  }
+
   async function dispatchPrivatePlayback(envelope) {
     try {
       if (envelope.variant === 'context-snapshot') {
@@ -2850,6 +2895,9 @@
       }
       if (envelope.variant === 'original-language') {
         return dispatchPrivateOriginalLanguage(envelope.context);
+      }
+      if (envelope.variant === 'active-primary-ttml') {
+        return readActivePrimaryTtml(envelope.context, envelope.payload.languageCode);
       }
       if (!privateContextMatches(getPrivatePlaybackSnapshot(), envelope.context)) {
         return privateFail('stale-context', 'page-context-mismatch');

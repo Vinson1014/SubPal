@@ -15,6 +15,7 @@ const VARIANTS = Object.freeze({
   'available-languages': { payloadKeys: EMPTY_KEYS, deadlineMs: 3000, contextBound: true },
   'current-language': { payloadKeys: EMPTY_KEYS, deadlineMs: 3000, contextBound: true },
   'original-language': { payloadKeys: EMPTY_KEYS, deadlineMs: 3000, contextBound: true },
+  'active-primary-ttml': { payloadKeys: new Set(['languageCode']), deadlineMs: 3000, contextBound: true },
   'switch-language': { payloadKeys: new Set(['languageCode']), deadlineMs: 10000, contextBound: true },
   'switch-secondary-language': { payloadKeys: new Set(['languageCode', 'excludedTrackIds']), deadlineMs: 10000, contextBound: true },
   'switch-track': { payloadKeys: new Set(['trackId']), deadlineMs: 10000, contextBound: true },
@@ -91,7 +92,8 @@ function parsePayload(variant, value) {
   const definition = VARIANTS[variant];
   const payload = strictOwnRecord(value, definition.payloadKeys, definition.requiredPayloadKeys ?? definition.payloadKeys);
   if (!payload) return null;
-  if (variant === 'switch-language' && !isNonEmptyString(payload.languageCode)) return null;
+  if ((variant === 'switch-language' || variant === 'active-primary-ttml') &&
+      !isNonEmptyString(payload.languageCode)) return null;
   if (variant === 'switch-secondary-language') {
     const ids = strictOwnArray(payload.excludedTrackIds);
     if (!isNonEmptyString(payload.languageCode) || !ids || !ids.every(id =>
@@ -247,6 +249,13 @@ function projectSuccess(variant, value) {
     const languages = outcome && strictOwnArray(outcome.languages);
     const projected = languages?.map(projectTrack);
     return projected && projected.every(Boolean) ? ok({ variant, languages: projected }) : null;
+  }
+  if (variant === 'active-primary-ttml') {
+    const keys = new Set(['track', 'rawContent']);
+    const outcome = strictOwnRecord(value, keys, keys);
+    const track = outcome && projectTrack(outcome.track);
+    return track?.code && track.trackId != null && !track.isNoneTrack && !track.isForcedNarrative &&
+      isNonEmptyString(outcome.rawContent) ? ok({ variant, track, rawContent: outcome.rawContent }) : null;
   }
   if (variant === 'current-language' || variant === 'switch-language' || variant === 'switch-secondary-language' || variant === 'switch-track') {
     const outcome = strictOwnRecord(value, new Set(['language']), new Set(['language']));

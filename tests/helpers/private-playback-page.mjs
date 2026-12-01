@@ -8,7 +8,7 @@ const selectionSource = await readFile(new URL('../../shared/secondary-track-sel
 const originalLanguageSource = await readFile(new URL('../../shared/original-language-resolver.js', import.meta.url), 'utf8');
 
 // 真實 classic page producer；僅替換 Netflix player 與訊息 transport，不替換 dispatcher。
-export function createPrivatePlaybackPage({ context, tracks, startingTrack, readAudioTracks, afterSet = async () => {} }) {
+export function createPrivatePlaybackPage({ context, tracks, startingTrack, readAudioTracks, readInternalPlayer, afterSet = async () => {} }) {
   const listeners = new Map();
   const responses = new Map();
   const mutations = [];
@@ -21,6 +21,7 @@ export function createPrivatePlaybackPage({ context, tracks, startingTrack, read
     getTimedTextTrack: () => current,
     getTimedTextTrackList: () => tracks,
     getAudioTrackList: readAudioTracks,
+    getInternalPlayer: readInternalPlayer,
     async setTimedTextTrack(track) {
       mutations.push(track.trackId);
       current = track;

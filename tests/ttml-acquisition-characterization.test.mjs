@@ -1749,6 +1749,62 @@ test('primary discovery renders a preloaded generic track only after confirming 
   assert.equal(harness.playbackCalls().some(call => call.variant.startsWith('switch-')), false);
 });
 
+test('primary acquisition can use the current viewable’s active TTML before any native cue', async t => {
+  const harness = await createTTMLHarness({ prepareSecondary: false });
+  t.after(() => harness.stop());
+  const interceptor = harness.interceptor();
+  const videoId = '70236040';
+  await harness.changeContext({ videoId, sessionId: `watch-${videoId}` });
+  interceptor.applyDualSubtitleEnabled(false);
+  interceptor.isActive = true;
+  const body = '<tt xmlns="http://www.w3.org/ns/ttml" xml:lang="zh"><body><p begin="49s" end="52s">片頭</p></body></tt>';
+  const activeTrack = {
+    bcp47: 'zh-Hant', trackId: 'same-id-in-several-episodes', rawTrackType: 'SUBTITLES', downloadableId: '12895',
+    subsManager: { manager: { _stream: { _ttml: body } } }
+  };
+  const viewable = { movieId: Number(videoId), tracks: { timedTextTrack: activeTrack } };
+  const directory = new Map([[Number(videoId), viewable]]);
+  const internalPlayer = { segment: { movieId: Number(videoId) }, playback: {
+    timedTextManager: { currentTrack: activeTrack }, playbackViewablesDataByMovieId: directory
+  } };
+  const page = createPrivatePlaybackPage({
+    context: harness.readiness().context, tracks: [activeTrack], startingTrack: activeTrack,
+    readInternalPlayer: () => internalPlayer
+  });
+  harness.setPlaybackResult('active-primary-ttml', ({ payload, expected }) => page.perform('active-primary-ttml', payload, expected));
+  harness.setPlaybackResult('current-language', ({ expected }) => page.perform('current-language', {}, expected));
+  harness.setPlaybackResult('switch-language', () => ({ ok: false, error: { kind: 'domain-rejected', code: 'unexpected-switch' } }));
+
+  const available = await interceptor.ensureLanguageAvailable('zh-Hant', 'primary');
+  assert.equal(available.success, true);
+  assert.equal(available.source, 'active-player-track');
+  assert.equal(harness.readiness().primary.ready, true);
+  assert.equal(harness.readiness().primary.trackId, activeTrack.trackId);
+  assert.equal(harness.playbackCalls().some(call => call.variant.startsWith('switch-')), false);
+
+  const { sessionId, epoch } = harness.readiness().context;
+  const read = () => page.perform('active-primary-ttml', { languageCode: 'zh-Hant' }, { videoId, sessionId, epoch });
+  // 相鄰集可以共用 trackId，但不能沿用另一集的下載內容。
+  viewable.tracks.timedTextTrack = { ...activeTrack, downloadableId: '12896' };
+  assert.equal((await read()).error?.code, 'active-primary-ttml-unavailable');
+  viewable.tracks.timedTextTrack = activeTrack;
+  activeTrack.isImageBased = true;
+  assert.equal((await read()).error?.code, 'active-primary-ttml-unavailable');
+  activeTrack.isImageBased = false;
+  activeTrack.isForcedNarrative = true;
+  assert.equal((await read()).error?.code, 'active-primary-ttml-unavailable');
+  activeTrack.isForcedNarrative = false;
+
+  const stream = activeTrack.subsManager.manager._stream;
+  stream._ttml = body.replace('xml:lang="zh"', 'xml:lang="zh-Hans"');
+  assert.equal((await read()).error?.code, 'active-primary-ttml-unavailable');
+  Object.defineProperty(stream, '_ttml', { get() {
+    internalPlayer.segment.movieId = Number(videoId) + 1;
+    return body;
+  } });
+  assert.equal((await read()).error?.kind, 'stale-context');
+});
+
 test('primary acquisition leaves the native track on the requested language while a preloaded candidate awaits confirmation', async t => {
   const harness = await createTTMLHarness({ realDomMatcher: true });
   t.after(() => harness.stop());

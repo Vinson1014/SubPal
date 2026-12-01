@@ -2032,6 +2032,31 @@ class SubtitleInterceptor {
       });
     }
 
+    if (this.isActive && this.primaryLanguage === languageCode) {
+      const active = await this.performPlayback('active-primary-ttml', { languageCode }, options.nativeWork.context);
+      if (!isCurrent()) return { success: false, reason: 'stale-native-work' };
+      if (active?.ok && this.primaryLanguage === languageCode && active.value.track.code === languageCode &&
+          (!options.expectedNativeTrack || this.sameNetflixTrack(active.value.track, options.expectedNativeTrack))) {
+        const { track, rawContent } = active.value;
+        const cacheKey = `${languageCode}_${context.videoId}_active=${encodeURIComponent(track.trackId)}`;
+        this.getTtmlAcquisitionIngress().capture({
+          source: 'netflix-page-script',
+          cacheKey, language: languageCode, rawContent,
+          requestInfo: {
+            source: 'active-player-track',
+            sessionIdAtRequest: context.sessionId,
+            currentTrackAtRequest: track,
+            derivedSubtitleVideo: { videoId: context.videoId, confidence: 'high', reason: 'active-player-only' }
+          }
+        });
+        if (this.isPrimarySubtitleSlotReady(languageCode, context)) {
+          return this.setLanguageAcquisitionResult(role, {
+            success: true, languageCode, source: 'active-player-track', durationMs: Date.now() - startedAt
+          });
+        }
+      }
+    }
+
     const currentLanguage = await this.getCurrentNetflixLanguage();
     if (!isCurrent()) return { success: false, reason: 'stale-native-work' };
     if (options.expectedNativeTrack) {
