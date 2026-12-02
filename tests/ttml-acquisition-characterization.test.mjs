@@ -1856,7 +1856,8 @@ test('primary acquisition can use the current viewable’s active TTML before an
 
 test('secondary acquisition reads only the newly selected track’s internal TTML and keeps the existing fallback and restore', async t => {
   for (const scenario of ['internal hit', 'missing TTML', 'empty parse', 'foreign track object', 'downloadable changed',
-    'user switched during setter', 'user switched before delivery', 'episode changed before delivery', 'epoch changed before delivery']) {
+    'user switched during setter', 'user switched before delivery', 'user switched away and back',
+    'episode changed before delivery', 'epoch changed before delivery']) {
     await t.test(scenario, async t => {
       const body = '<tt xml:lang="en"><body><p begin="0s" end="2s">Selected subtitles</p></body></tt>';
       const harness = await createTTMLHarness({
@@ -1902,9 +1903,18 @@ test('secondary acquisition reads only the newly selected track’s internal TTM
           }
         }
       });
-      for (const variant of ['current-language', 'switch-track']) {
-        harness.setPlaybackResult(variant, input => page.perform(input.variant, input.payload, input.expected));
-      }
+      const switchedAwayAndBack = scenario === 'user switched away and back';
+      let observedUserTrack = false;
+      harness.setPlaybackResult('switch-track', input => page.perform(input.variant, input.payload, input.expected));
+      harness.setPlaybackResult('current-language', async input => {
+        const result = await page.perform(input.variant, input.payload, input.expected);
+        if (switchedAwayAndBack && result.value?.language?.trackId === user.trackId) {
+          // SubPal 已讀到使用者選的另一軌；在本次取得收尾前，使用者又選回目標軌。
+          observedUserTrack = true;
+          selectNative(target);
+        }
+        return result;
+      });
       let readResult;
       let fallbackKey;
       let waiterResult;
@@ -1919,7 +1929,7 @@ test('secondary acquisition reads only the newly selected track’s internal TTM
       harness.setPlaybackResult('active-secondary-ttml', async input => {
         assert.deepEqual(JSON.parse(JSON.stringify(input.payload)), { languageCode: 'en', trackId: 'en-track' });
         readResult = await page.perform(input.variant, input.payload, input.expected);
-        if (scenario === 'user switched before delivery') selectNative(user);
+        if (scenario === 'user switched before delivery' || switchedAwayAndBack) selectNative(user);
         if (scenario === 'episode changed before delivery') harness.switchPlayback('81234568', { keepSession: true });
         if (scenario === 'epoch changed before delivery') await harness.changeContext({ epoch: 2 });
         if (scenario === 'missing TTML') captureFallback();
@@ -1946,10 +1956,16 @@ test('secondary acquisition reads only the newly selected track’s internal TTM
         assert.equal(waiterResult.matched, true);
       }
       if (scenario === 'empty parse') assert.ok(interceptor.debugEvents.some(event => event.type === 'RAW_TTML_PARSE_EMPTY'));
-      assert.equal(readResult?.ok, direct || contextChanged || scenario === 'empty parse' || scenario === 'user switched before delivery');
+      assert.equal(readResult?.ok, direct || contextChanged || scenario === 'empty parse' ||
+        scenario === 'user switched before delivery' || switchedAwayAndBack);
       if (scenario === 'foreign track object' || scenario === 'user switched during setter') assert.equal(internalReads, 0);
+      if (switchedAwayAndBack) {
+        assert.equal(observedUserTrack, true);
+        assert.equal(page.current(), target);
+      } else {
+        assert.equal(page.current(), userChanged ? user : contextChanged ? target : primary);
+      }
       assert.deepEqual(page.mutations, userChanged || contextChanged ? ['en-track'] : ['en-track', 'zh-track']);
-      assert.equal(page.current(), userChanged ? user : contextChanged ? target : primary);
       if (!contextChanged) assert.equal(harness.readiness().primary.cacheKey, primaryKey);
       assert.equal(interceptor.acquisitionWaiters.size, 0);
     });

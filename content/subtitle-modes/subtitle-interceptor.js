@@ -1954,7 +1954,7 @@ class SubtitleInterceptor {
             await this.switchOwnedNetflixTrack(nativeWork, 'switch-secondary-language', { languageCode: selected.code, excludedTrackIds: [...excludedTrackIds] });
           if (!isSelectedCurrent()) return { success: false, reason: 'stale-secondary-acquisition' };
           if (!result?.ok || !this.sameNetflixTrack(result.value.language, selected)) continue;
-          const loaded = await this.tryLoadActiveSecondaryTtml(selected, nativeWork.context, isSelectedCurrent);
+          const loaded = await this.tryLoadActiveSecondaryTtml(selected, nativeWork, isSelectedCurrent);
           if (!isSelectedCurrent()) return { success: false, reason: 'stale-secondary-acquisition' };
           if (loaded) {
             if (selected.degraded) this.recordDebugEvent('SECONDARY_TRACK_DEGRADED', selected);
@@ -1990,7 +1990,8 @@ class SubtitleInterceptor {
     });
   }
 
-  async tryLoadActiveSecondaryTtml(selected, context, isCurrent) {
+  async tryLoadActiveSecondaryTtml(selected, nativeWork, isCurrent) {
+    const { context } = nativeWork;
     const { code: languageCode, trackId } = selected;
     if (trackId == null || this.isLanguageSlotReady(languageCode, 'secondary')) return false;
 
@@ -2000,6 +2001,13 @@ class SubtitleInterceptor {
 
     // 跨訊息回應期間使用者可能換軌，即使影片和播放世代未變也須再核對。
     const current = await this.performPlayback('current-language', {}, context);
+    // 一旦觀察到使用者換軌，即使之後又選回目標軌，也不能再還原。
+    if (current?.ok && nativeWork.ownedTarget && this.isNativeRestoreCurrent(nativeWork) &&
+        !this.sameNetflixTrack(current.value.language, nativeWork.ownedTarget)) {
+      nativeWork.cancelled = true;
+      this.recordDebugEvent('NATIVE_TRACK_OWNERSHIP_LOST', { role: 'secondary' });
+      return false;
+    }
     if (!isCurrent() || !current?.ok || current.value.language?.code !== languageCode ||
         current.value.language.trackId !== trackId || this.isLanguageSlotReady(languageCode, 'secondary')) return false;
 
